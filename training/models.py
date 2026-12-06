@@ -5,13 +5,16 @@
     "mlp_shallow"   # 一层 tanh MLP：in -> 128 -> out
     "linear"        # 单层线性：in -> out
 
-循环模型（ppo_soccer_tbptt.py 用，config 的 player0_model / player1_model）：
-    "lstm"          # 手写单步 LSTM 单元(128) -> 动作 / 价值 / 消息头
-    "lstm_small"    # 手写单步 LSTM 单元(64) -> 动作 / 价值 / 消息头
-注意：循环模型内部不使用 torch 内置 LSTM/GRU/RNN；只含线性层等单步结构，
+循环 Actor（ppo_soccer_tbptt.py，config 的 player0_model / player1_model）：
+    "lstm"          # 手写单步 LSTM 单元(128) -> 动作 / 消息头
+    "lstm_small"    # 手写单步 LSTM 单元(64) -> 动作 / 消息头
+循环 Critic（同一训练器，config 的 critic0_model / critic1_model）：
+    "lstm"          # 手写单步 LSTM 单元(128) -> 价值头
+    "lstm_small"    # 手写单步 LSTM 单元(64) -> 价值头
+注意：循环 Actor / Critic 内部都不使用 torch 内置 LSTM/GRU/RNN；只含线性层等单步结构，
 h/c 状态由包装器在时间步之间显式传递。
 
-隐藏层宽度直接写死在各模型类里（不再作为 config 参数）；模型统一构造为
+前馈模型的隐藏层宽度直接写死在各模型类里（不再作为 config 参数），构造为
 cls(in_dim, out_dim, out_std=...)：输入头按 in_dim、输出头按 out_dim 自动建立。
 """
 from __future__ import annotations
@@ -90,7 +93,7 @@ def model_structure(model: nn.Module):
     return sorted((k, tuple(v.shape)) for k, v in model.state_dict().items())
 
 
-# ================= 循环模型（ppo_soccer_tbptt.py 的队友网络） =================
+# ================= 循环模型（ppo_soccer_tbptt.py 的队友 Actor / Critic） =================
 # 不使用 torch 内置的 LSTM/GRU/RNN（它们把时间步状态藏在模块内部）。
 # 这里只实现“单步”的线性门控单元，h/c 由包装器显式传入/传出，
 # 时间步之间的状态传递全部在 TeamLSTMWrapper 里完成。
@@ -98,11 +101,20 @@ def model_structure(model: nn.Module):
 MSG_DIM = 8
 
 RECURRENT_MODEL_CLASSES: dict[str, type[nn.Module]] = {}
+RECURRENT_CRITIC_CLASSES: dict[str, type[nn.Module]] = {}
 
 
 def register_recurrent_model(name: str):
     def deco(cls):
         RECURRENT_MODEL_CLASSES[name] = cls
+        return cls
+
+    return deco
+
+
+def register_recurrent_critic_model(name: str):
+    def deco(cls):
+        RECURRENT_CRITIC_CLASSES[name] = cls
         return cls
 
     return deco
@@ -138,11 +150,11 @@ class _LSTMCell(nn.Module):
 
 
 class _LSTMPolicy(nn.Module):
-    """单个队友的单步循环策略：当前步特征 + 显式 h/c -> 动作 / 价值 / 消息 + 新 h/c。
+    """单步循环 Actor：当前步特征 + 显式 h/c -> 动作 logit / 消息 + 新 h/c。
 
     模块内部不保存任何跨时间步状态；forward(x, (h, c)) 返回
-    (action_logits, value, message, (new_h, new_c))，
-    h/c 的传递由 TeamLSTMWrapper 在时间步之间完成。
+    (action_logits, message, (new_h, new_c))，h/c 由 TeamLSTMWrapper 传递。
+    Critic 已拆成独立网络（见 _LSTMCritic / build_recurrent_critic_model）。
     """
 
     HIDDEN = 128
@@ -151,19 +163,36 @@ class _LSTMPolicy(nn.Module):
         super().__init__()
         self.cell = _LSTMCell(in_dim, self.HIDDEN)
         self.actor = layer_init(nn.Linear(self.HIDDEN, action_dim), std=0.01)
-        self.critic = layer_init(nn.Linear(self.HIDDEN, 1), std=1.0)
         self.message = layer_init(nn.Linear(self.HIDDEN, MSG_DIM), std=0.01)
 
     def forward(self, x, state):
         h, c = state
         h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
-        feat = h
         return (
-            self.actor(feat),
-            self.critic(feat).flatten(),
-            torch.tanh(self.message(feat)),
+            self.actor(h),
+            torch.tanh(self.message(h)),
             (h.unsqueeze(0), c.unsqueeze(0)),
         )
+
+
+class _LSTMCritic(nn.Module):
+    """单步循环 Critic：当前步特征 + 显式 h/c -> 价值 + 新 h/c。
+
+    模块内部不保存任何跨时间步状态；forward(x, (h, c)) 返回
+    (value, (new_h, new_c))，h/c 由 TeamLSTMWrapper 传递。
+    """
+
+    HIDDEN = 128
+
+    def __init__(self, in_dim: int):
+        super().__init__()
+        self.cell = _LSTMCell(in_dim, self.HIDDEN)
+        self.value = layer_init(nn.Linear(self.HIDDEN, 1), std=1.0)
+
+    def forward(self, x, state):
+        h, c = state
+        h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
+        return self.value(h).flatten(), (h.unsqueeze(0), c.unsqueeze(0))
 
 
 @register_recurrent_model("lstm")
@@ -176,9 +205,27 @@ class LSTMPolicySmall(_LSTMPolicy):
     HIDDEN = 64
 
 
+@register_recurrent_critic_model("lstm")
+class LSTMCritic(_LSTMCritic):
+    HIDDEN = 128
+
+
+@register_recurrent_critic_model("lstm_small")
+class LSTMCriticSmall(_LSTMCritic):
+    HIDDEN = 64
+
+
 def build_recurrent_model(name: str, in_dim: int, action_dim: int) -> nn.Module:
-    """按名字构造循环模型；输入维度由包装器决定（obs + 队友消息），输出动作维度。"""
+    """按名字构造循环 Actor；输入维度由包装器决定（obs + 队友消息），输出动作维度。"""
     cls = RECURRENT_MODEL_CLASSES.get(name)
     if cls is None:
-        raise SystemExit(f"未知循环模型 {name!r}；可用循环模型：{sorted(RECURRENT_MODEL_CLASSES)}（见 training/models.py）")
+        raise SystemExit(f"未知循环 Actor 模型 {name!r}；可用：{sorted(RECURRENT_MODEL_CLASSES)}（见 training/models.py）")
     return cls(in_dim, action_dim)
+
+
+def build_recurrent_critic_model(name: str, in_dim: int) -> nn.Module:
+    """按名字构造循环 Critic；输入维度由包装器决定（obs + 队友消息），输出 1 维价值。"""
+    cls = RECURRENT_CRITIC_CLASSES.get(name)
+    if cls is None:
+        raise SystemExit(f"未知循环 Critic 模型 {name!r}；可用：{sorted(RECURRENT_CRITIC_CLASSES)}（见 training/models.py）")
+    return cls(in_dim)

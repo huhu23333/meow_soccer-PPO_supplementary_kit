@@ -189,8 +189,10 @@ def load_checkpoint(path: Path) -> tuple[str, dict, dict, dict]:
     fmt = ckpt.get("format_version")
     if fmt == 2 and any(k.startswith("pi.") for k in state):
         return "ff", config, state, models
-    if fmt == 1 and any(k.startswith("models.") for k in state):
+    if fmt == 2 and any(k.startswith("models.") for k in state):
         return "team_lstm", config, state, models
+    if fmt == 1 and any(k.startswith("models.") for k in state):
+        _fail("旧版 TBPTT 检查点（Critic 还在 Actor 内）已不兼容，请用新版训练器重新训练后再导出。")
     _fail(
         "无法识别的检查点格式：只适配 ppo_soccer_ff.py（前馈 Wrapper）和 "
         "ppo_soccer_tbptt.py（TeamLSTMWrapper）保存的 .pt；自定义包装器需自行实现转换。"
@@ -471,7 +473,7 @@ def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details
         header = (
             "// 自动生成：由 training/export_player.py 从内置前馈 Wrapper 导出。\n"
             "// 结构：48 维环境特征 -> 前馈 actor 网络（mlp / mlp_shallow / linear）-> 58 logit argmax。\n"
-            "// 每名球员独立使用同一网络，MSG 恒为 0。\n"
+            "// 每名球员独立使用同一前馈 actor 网络，MSG 恒为 0；Critic 只用于训练，不导出。\n"
         )
     else:
         model_cpp = _lstm_model_cpp(details["load_expr"])  # type: ignore[index]
@@ -497,7 +499,8 @@ def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details
         header = (
             "// 自动生成：由 training/export_player.py 从内置 TeamLSTMWrapper 导出。\n"
             "// 结构：48 维环境特征 + 8 维队友消息 -> 手写单步 LSTM -> 动作 logit + 8 维消息。\n"
-            "// 每名球员进程只跑自己 IDX 对应的网络；队友消息用上一行 MATE_MSG 的 8 个符号位近似。\n"
+            "// 每名球员进程只跑自己 IDX 对应的 Actor；队友消息用上一行 MATE_MSG 的 8 个符号位近似。\n"
+            "// Critic 只用于训练，不导出（C++ 推理不需要价值）。\n"
         )
     header += (
         "//\n"

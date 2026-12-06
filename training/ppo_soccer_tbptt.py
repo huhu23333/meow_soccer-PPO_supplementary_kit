@@ -6,12 +6,13 @@
   config.use_tbptt=True 时按 sequence_length 分段反传、用 burn_in 预热状态（截断 TBPTT）；
   因此梯度会穿过「0 号发出的消息 -> 1 号后续决策」和「1 号 -> 0 号」这两条信息流，
   而不是把两个球员当成两个互不相关的独立样本；
-- 两个队友的网络可以共用（config 里 player0_model == player1_model），
-  也可以分别指定（两个名字不同则分别建网络）；
+- 两个队友的 Actor 可以共用（config 里 player0_model == player1_model），也可以分别指定；
+  Critic 已从 Actor 中拆出来：critic0_model / critic1_model 分别配置，
+  share_teammate_critic 控制两个队友是否共用一个 Critic；value 取两名队友 Critic 的平均；
 - 通信消息的实现在 training/wrapper.py 的 TeamLSTMWrapper 里，交给用户自行扩展。
 
 与训练器约定好的固定 BPTT 接口（改动消息语义时保持不变即可）：
-    state = (h0, c0, msg0, h1, c1, msg1)
+    state = (h0, c0, msg0, h1, c1, msg1, ch0, cc0, ch1, cc1)
     act(obs_pair, done, state) -> {"action","logprob","entropy","value","state"}
     evaluate(obs_seq, action_seq, done_seq, state0) -> {"logprob","entropy","value"}，(T,G)
     value(obs_pair, done, state) -> (G,)
@@ -23,7 +24,7 @@
 - BPTT 的 minibatch 按「局」划分，要求 num_games 能被 num_minibatches 整除；
 - 截断 TBPTT 的 sequence_length / burn_in 在 config 的「仅 TBPTT」分区里配置；
 - 每轮迭代的 global_step 按 2 * num_games 累加（与 config 里 total_timesteps 的口径一致）；
-- 续训只恢复模型 / 优化器 / 轮数，不恢复环境、LSTM 状态和消息（环境重新开局，状态清零）；
+- 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的 LSTM 状态和消息（环境重新开局，状态清零）；
 - 目前消息只在训练/评测进程内部传递，还没有导出成 C++ player 之间的协议消息。
 """
 from __future__ import annotations
@@ -52,7 +53,7 @@ from ppo_soccer_ff import EVAL_TB_METRICS, SoccerVecEnv, resolve_path  # noqa: E
 from soccer_env import OBS_DIM  # noqa: E402
 from wrapper import TeamLSTMWrapper  # noqa: E402
 
-LSTM_CHECKPOINT_FORMAT = 1
+LSTM_CHECKPOINT_FORMAT = 2
 
 
 def validate_config(cfg: Config) -> None:
@@ -60,7 +61,13 @@ def validate_config(cfg: Config) -> None:
         raise SystemExit(
             "share_teammate_network=True 时要求 player0_model == player1_model；"
             f"当前 player0_model={cfg.player0_model!r} != player1_model={cfg.player1_model!r}。"
-            "要分别使用两个网络，请把 share_teammate_network 改为 False。"
+            "要分别使用两个 Actor，请把 share_teammate_network 改为 False。"
+        )
+    if cfg.share_teammate_critic and cfg.critic0_model != cfg.critic1_model:
+        raise SystemExit(
+            "share_teammate_critic=True 时要求 critic0_model == critic1_model；"
+            f"当前 critic0_model={cfg.critic0_model!r} != critic1_model={cfg.critic1_model!r}。"
+            "要分别使用两个 Critic，请把 share_teammate_critic 改为 False。"
         )
     if len(cfg.train_opponents) != len(cfg.train_opp_games):
         raise SystemExit("train_opponents 与 train_opp_games 长度不一致")
@@ -102,6 +109,9 @@ def save_checkpoint(
             "player0": cfg.player0_model,
             "player1": cfg.player1_model,
             "share": cfg.share_teammate_network,
+            "critic0": cfg.critic0_model,
+            "critic1": cfg.critic1_model,
+            "share_critic": cfg.share_teammate_critic,
         },
         "iteration": iteration,
         "global_step": global_step,
@@ -121,7 +131,9 @@ def load_checkpoint(path: Path) -> dict:
     if checkpoint.get("format_version") != LSTM_CHECKPOINT_FORMAT:
         raise SystemExit(
             f"检查点格式不匹配（{checkpoint.get('format_version')} != {LSTM_CHECKPOINT_FORMAT}）："
-            "ppo_soccer_tbptt.py 只读自己保存的  *_lstm_iter*.pt；ppo_soccer_ff.py 的检查点请用另一个训练器。"
+            "ppo_soccer_tbptt.py 只读自己保存的 *_lstm_iter*.pt；"
+            "旧版（Critic 还在 Actor 内）的 TBPTT 检查点格式已不兼容，需要重新训练；"
+            "ppo_soccer_ff.py 的检查点请用另一个训练器。"
         )
     return checkpoint
 
@@ -240,7 +252,12 @@ def run(cfg: Config = CONFIG) -> None:
     )
 
     wrapper = TeamLSTMWrapper(
-        cfg.player0_model, cfg.player1_model, share_network=cfg.share_teammate_network
+        cfg.player0_model,
+        cfg.player1_model,
+        share_network=cfg.share_teammate_network,
+        critic0_model=cfg.critic0_model,
+        critic1_model=cfg.critic1_model,
+        share_critic=cfg.share_teammate_critic,
     ).to(device)
     optimizer = optim.Adam(wrapper.parameters(), lr=cfg.learning_rate, eps=1e-5)
 
@@ -250,6 +267,9 @@ def run(cfg: Config = CONFIG) -> None:
             saved_models.get("player0") != cfg.player0_model
             or saved_models.get("player1") != cfg.player1_model
             or saved_models.get("share", True) != cfg.share_teammate_network
+            or saved_models.get("critic0") != cfg.critic0_model
+            or saved_models.get("critic1") != cfg.critic1_model
+            or saved_models.get("share_critic", True) != cfg.share_teammate_critic
         ):
             print(
                 f"[resume] 检查点模型设置 {saved_models} 与 config 不同，将按 config 结构加载",

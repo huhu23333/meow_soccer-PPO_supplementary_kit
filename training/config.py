@@ -40,43 +40,35 @@ class Config:
     # =========================================================================
 
     # ---------------- 实验 ----------------
-    exp_name: str = "ppo_soccer"
+    exp_name: str = "ppo_soccer_demo"
     seed: int = 1
     torch_deterministic: bool = True
     cuda: bool = True
 
     # ---------------- 环境与对手 ----------------
-    num_games: int = 140
-    """并行局数；每局只控制 A 队 2 人，所以 PPO 的 num_envs = 2 * num_games（35 对手 × 4 局）"""
+    num_games: int = 15
+    """并行局数；每局只控制 A 队 2 人，所以 PPO 的 num_envs = 2 * num_games（演示：3 个对手共 15 局）"""
     threads: int = 4
     """环境与 torch 共用的 CPU 线程数"""
     train_opponents: list[str] = field(default_factory=lambda: [
-        "builtin_roles", "builtin_baseline", "builtin_midfield", "builtin_sparring",
-        "ep8_roles", "ep8_baseline", "ep8_midfield", "ep8_sparring",
-        "ep8_team1_a", "ep8_team1_b", "ep8_team2_a", "ep8_team2_b", "ep8_team3_a", "ep8_team3_b",
-        "ep8_team4_a", "ep8_team4_b", "ep8_team5_a", "ep8_team5_b", "ep8_team6_a", "ep8_team6_b",
-        "ep13_astra", "ep13_opus", "ep13_neon", "ep13_qwen", "ep13_minimax",
-        "ep13_deepseek", "ep13_kimi", "ep13_glm", "ep13_doubao",
-        "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
-        "ep13_baseline", "ep13_midfield", "ep13_sparring",
+        "builtin_roles", "builtin_baseline", "builtin_midfield",
     ])
-    """训练对手列表：全部 35 个（4 个 builtin_* 内置实现 + ep8_bots/ 下 16 个第 8 集 bot
-    （其中 ep8_roles 复用内置 roles）+ ep13_bots 的 15 份第 13 期 bot），与 train_opp_games 一一对应。
-    完整可复制列表与文件映射见 training/opponents.py 开头。"""
-    train_opp_games: list[int] = field(default_factory=lambda: [4] * 35)
-    """每个训练对手分到多少局；各局数之和必须等于 num_games（当前 35 × 4 = 140）"""
+    """演示用训练对手：3 个内置 bot，不依赖 ep8_bots/ 或 ep13_bots/ 外部文件。
+    完整 35 个可用对手及文件映射见 training/opponents.py 开头。"""
+    train_opp_games: list[int] = field(default_factory=lambda: [4, 5, 6])
+    """每个训练对手分到多少局；各局数之和必须等于 num_games（演示：4 + 5 + 6 = 15）"""
     reward_shaping: float = 0.3
     """球靠近自己时的塑形奖励系数（0 = 只用进球 / 推进 / 失球奖励）"""
 
     # ---------------- PPO 算法 ----------------
-    total_timesteps: int = 3_000_000_000
+    total_timesteps: int = 1_000_000
     learning_rate: float = 2.5e-4
     num_steps: int = 128
     """每次 rollout 的步数；TBPTT 版本中它也是单条轨迹的最大长度"""
     anneal_lr: bool = True
     gamma: float = 0.99
     gae_lambda: float = 0.95
-    num_minibatches: int = 4
+    num_minibatches: int = 3
     update_epochs: int = 4
     norm_adv: bool = True
     clip_coef: float = 0.1
@@ -87,23 +79,16 @@ class Config:
     target_kl: float | None = None
 
     # ---------------- 评测 ----------------
-    eval_every_iters: int = 100
+    eval_every_iters: int = 20
     """每训练多少轮（iter）评测一次，在当前轮更新 / 日志之后执行；0 = 关闭评测。
     续训时按恢复后的轮数继续，只在 iteration 为该值整数倍时评测。"""
     eval_games: int = 4
     """每个评测对手各打多少局（指标取这些局的平均）"""
     eval_opponents: list[str] = field(default_factory=lambda: [
-        "builtin_roles", "builtin_baseline", "builtin_midfield", "builtin_sparring",
-        "ep8_roles", "ep8_baseline", "ep8_midfield", "ep8_sparring",
-        "ep8_team1_a", "ep8_team1_b", "ep8_team2_a", "ep8_team2_b", "ep8_team3_a", "ep8_team3_b",
-        "ep8_team4_a", "ep8_team4_b", "ep8_team5_a", "ep8_team5_b", "ep8_team6_a", "ep8_team6_b",
-        "ep13_astra", "ep13_opus", "ep13_neon", "ep13_qwen", "ep13_minimax",
-        "ep13_deepseek", "ep13_kimi", "ep13_glm", "ep13_doubao",
-        "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
-        "ep13_baseline", "ep13_midfield", "ep13_sparring",
+        "builtin_baseline",
     ])
-    """评测对手列表：全部 35 个（4 个 builtin_* 内置实现 + ep8_bots/ 下 16 个第 8 集 bot
-    + ep13_bots 的 15 份第 13 期 bot）。每个对手各打 eval_games 局，TensorBoard 里同一指标按对手叠线。"""
+    """演示用评测对手：只评测三个训练对手中的 builtin_baseline。
+    每个评测对手各打 eval_games 局；完整 35 个可选名单见 training/opponents.py 开头。"""
     eval_seed: int = 1001
     """评测使用的固定种子（每次评测相同，便于横向对比）"""
 
@@ -118,7 +103,7 @@ class Config:
     # ---------------- 检查点 ----------------
     checkpoint_dir: str = "checkpoints"
     """检查点目录（相对本文件所在目录）"""
-    save_every_iters: int = 200
+    save_every_iters: int = 20
     """每多少轮保存一次 .pt（0 = 只在训练结束时保存）"""
     resume_from: str = ""
     """从哪个 .pt 恢复训练（模型 / 优化器 / 轮数）；空串 = 从头训练。
@@ -137,15 +122,23 @@ class Config:
     # 三、仅 TBPTT（training/ppo_soccer_tbptt.py）使用
     # =========================================================================
 
-    # ---------------- 两名队友的网络 ----------------
+    # ---------------- 两名队友的 Actor / Critic 网络 ----------------
     player0_model: str = "lstm"
-    """0 号队友使用的循环模型名（见 training/models.py 的循环模型列表）"""
+    """0 号队友使用的循环 Actor 模型名（见 training/models.py 的循环模型列表）"""
     player1_model: str = "lstm"
-    """1 号队友的循环模型名"""
+    """1 号队友的循环 Actor 模型名"""
     share_teammate_network: bool = True
-    """True 时必须 player0_model == player1_model，两名队友共用同一个网络实例（共享权重）；
+    """True 时必须 player0_model == player1_model，两名队友共用同一个 Actor 实例（共享权重）；
     True 但两个模型名不同会直接拒绝运行；
-    False 时分别建两个网络（同名也建两套独立权重）"""
+    False 时分别建两个 Actor（同名也建两套独立权重）"""
+    critic0_model: str = "lstm"
+    """0 号队友的循环 Critic 模型名（lstm / lstm_small）；与 Actor 独立配置"""
+    critic1_model: str = "lstm"
+    """1 号队友的循环 Critic 模型名"""
+    share_teammate_critic: bool = True
+    """True 时必须 critic0_model == critic1_model，两名队友共用同一个 Critic 实例（共享权重）；
+    True 但两个模型名不同会直接拒绝运行；
+    False 时分别建两个 Critic（同名也建两套独立权重）"""
 
     # ---------------- 截断 TBPTT ----------------
     use_tbptt: bool = False
@@ -153,7 +146,7 @@ class Config:
     True -> 按 sequence_length 分段反传，每段之前用 burn_in 步（无梯度）重建循环状态。"""
     sequence_length: int = 32
     """TBPTT 每段参与反传的步数（use_tbptt=True 时生效；要求 1 <= sequence_length <= num_steps）"""
-    burn_in: int = 8
+    burn_in: int = 16
     """TBPTT 每段之前用于重建状态的无梯度步数（use_tbptt=True 时生效）。
     段起点 s 的状态这样得到：burn_in >= s 时从 rollout 起点用保存的初始状态精确重放；
     否则从 s-burn_in 处的零状态重放 burn_in 步（近似，0 表示非首段直接冷启动）。"""
