@@ -122,10 +122,13 @@ class TeamLSTMWrapper(nn.Module):
     固定的 BPTT 状态形式（训练器只依赖下面这些接口；消息怎么算由本类决定）：
         state 是张量列表，元素形状均为 (G, 宽度)，按下面顺序拼接：
             Actor0 的 STATE_SIZES、Actor1 的 STATE_SIZES、
-            Critic0 的 STATE_SIZES、Critic1 的 STATE_SIZES、msg0、msg1
+            Critic0 的 STATE_SIZES、Critic1 的 STATE_SIZES、
+            非零消息维度的消息槽位（msg0_dim > 0 时一个，msg1_dim > 0 时一个）
         模型用 STATE_SIZES 声明自己要跨步传递的张量宽度；空列表表示无状态，不占槽位。
-        状态数量等于各模型 STATE_SIZES 长度之和再加两个消息槽位，不设上限。
+        状态数量不设上限，与该列表和消息维度一致。
         本包装器不区分每个张量的语义（h、c 或其他名称都由模型自己决定）。
+        information_paths() 返回跨步信息传播边与有状态模型，供训练器判断依赖。
+        bptt_horizon() 返回最大回看步数；有循环状态或消息环时返回 None。
         initial_state(G, device) -> 与该列表长度一致的零张量列表
         act(obs_pair, done, state)：
             obs_pair (G, 2, OBS_DIM)，done (G,) 标记该局是否刚结束（先清零该局状态），
@@ -152,7 +155,6 @@ class TeamLSTMWrapper(nn.Module):
     preprocess / postprocess / _forward 和 state 形式即可，训练器依赖的固定契约不变。
     """
 
-    INPUT_DIM = OBS_DIM + MSG_DIM  # 自己的 obs + 队友上一步消息
     ACTION_DIM = N_MOVE + N_KICK
     OUTPUT_KEYS = ("action", "logprob", "entropy", "value")
 
@@ -164,26 +166,33 @@ class TeamLSTMWrapper(nn.Module):
         critic0_model: str = "lstm",
         critic1_model: str = "lstm",
         share_critic: bool = True,
+        msg0_dim: int = MSG_DIM,
+        msg1_dim: int = MSG_DIM,
     ):
         super().__init__()
+        if msg0_dim < 0 or msg1_dim < 0:
+            raise SystemExit(f"消息维度必须非负，当前 msg0_dim={msg0_dim}, msg1_dim={msg1_dim}")
         if share_network and player0_model != player1_model:
             raise SystemExit(
                 "share_teammate_network=True 只允许两名队友使用同一个 Actor 模型名（共享同一个网络实例）；"
                 f"当前 player0_model={player0_model!r} != player1_model={player1_model!r}。"
                 "如果要分别使用两个网络，请把 share_teammate_network 设为 False。"
             )
-        net0 = build_model(
-            player0_model, self.INPUT_DIM, self.ACTION_DIM, out_std=0.01, msg_dim=MSG_DIM
-        )
+        if share_network and player0_model == player1_model and msg0_dim != msg1_dim:
+            raise SystemExit(
+                "共享 Actor 要求 msg0_dim == msg1_dim，当前 "
+                f"msg0_dim={msg0_dim}, msg1_dim={msg1_dim}；请改为分别建网络或统一消息维度。"
+            )
+        in0 = OBS_DIM + msg1_dim
+        in1 = OBS_DIM + msg0_dim
+        net0 = build_model(player0_model, in0, self.ACTION_DIM, out_std=0.01, msg_dim=msg0_dim)
         if share_network and player0_model == player1_model:
             # 同一个网络实例：两名队友共享权重，但各自维护状态/消息
             self.models = nn.ModuleList([net0])
             self._player_indices = (0, 0)
         else:
             # 分别建两个网络（即使模型名相同也是两套独立权重）
-            net1 = build_model(
-                player1_model, self.INPUT_DIM, self.ACTION_DIM, out_std=0.01, msg_dim=MSG_DIM
-            )
+            net1 = build_model(player1_model, in1, self.ACTION_DIM, out_std=0.01, msg_dim=msg1_dim)
             self.models = nn.ModuleList([net0, net1])
             self._player_indices = (0, 1)
 
@@ -193,15 +202,22 @@ class TeamLSTMWrapper(nn.Module):
                 f"当前 critic0_model={critic0_model!r} != critic1_model={critic1_model!r}。"
                 "如果要分别使用两个 Critic，请把 share_teammate_critic 设为 False。"
             )
-        critic0 = build_model(critic0_model, self.INPUT_DIM, 1, out_std=1.0, msg_dim=0)
+        if share_critic and critic0_model == critic1_model and msg0_dim != msg1_dim:
+            raise SystemExit(
+                "共享 Critic 要求 msg0_dim == msg1_dim，当前 "
+                f"msg0_dim={msg0_dim}, msg1_dim={msg1_dim}；请改为分别建网络或统一消息维度。"
+            )
+        critic0 = build_model(critic0_model, in0, 1, out_std=1.0, msg_dim=0)
         if share_critic and critic0_model == critic1_model:
             self.critics = nn.ModuleList([critic0])
             self._critic_indices = (0, 0)
         else:
-            critic1 = build_model(critic1_model, self.INPUT_DIM, 1, out_std=1.0, msg_dim=0)
+            critic1 = build_model(critic1_model, in1, 1, out_std=1.0, msg_dim=0)
             self.critics = nn.ModuleList([critic0, critic1])
             self._critic_indices = (0, 1)
 
+        self._msg0_dim = msg0_dim
+        self._msg1_dim = msg1_dim
         net1 = self.models[self._player_indices[1]]
         cnet0 = self.critics[self._critic_indices[0]]
         cnet1 = self.critics[self._critic_indices[1]]
@@ -209,20 +225,74 @@ class TeamLSTMWrapper(nn.Module):
         self._n_a1 = len(net1.STATE_SIZES)
         self._n_c0 = len(cnet0.STATE_SIZES)
         self._n_c1 = len(cnet1.STATE_SIZES)
+        msg_sizes = ([msg0_dim] if msg0_dim > 0 else []) + ([msg1_dim] if msg1_dim > 0 else [])
         self._state_sizes = (
             list(net0.STATE_SIZES)
             + list(net1.STATE_SIZES)
             + list(cnet0.STATE_SIZES)
             + list(cnet1.STATE_SIZES)
-            + [MSG_DIM, MSG_DIM]
+            + msg_sizes
         )
         self.reset()
 
     def dims(self) -> dict:
-        return {"input": self.INPUT_DIM, "action": self.ACTION_DIM, "msg": MSG_DIM}
+        return {"action": self.ACTION_DIM, "msg0": self._msg0_dim, "msg1": self._msg1_dim}
+
+    def information_paths(self) -> dict:
+        """返回跨步信息传播路径与状态声明，训练器据此判断 BPTT 依赖。"""
+        stateful = []
+        if self.models[self._player_indices[0]].STATE_SIZES:
+            stateful.append("actor0")
+        if self.models[self._player_indices[1]].STATE_SIZES:
+            stateful.append("actor1")
+        if self.critics[self._critic_indices[0]].STATE_SIZES:
+            stateful.append("critic0")
+        if self.critics[self._critic_indices[1]].STATE_SIZES:
+            stateful.append("critic1")
+        edges = []
+        if self._msg0_dim > 0:
+            edges.append(("actor0", "actor1", 1))
+            edges.append(("actor0", "critic1", 1))
+        if self._msg1_dim > 0:
+            edges.append(("actor1", "actor0", 1))
+            edges.append(("actor1", "critic0", 1))
+        return {
+            "nodes": ("actor0", "actor1", "critic0", "critic1"),
+            "stateful": tuple(stateful),
+            "edges": tuple(edges),
+        }
+
+    def bptt_horizon(self):
+        """返回跨步依赖的最大回看步数；存在循环状态或消息环时返回 None。"""
+        info = self.information_paths()
+        if info["stateful"]:
+            return None
+        adj = {node: [] for node in info["nodes"]}
+        for src, dst, _delay in info["edges"]:
+            adj[src].append(dst)
+        color = {node: 0 for node in info["nodes"]}
+        depth = {}
+
+        def visit(node):
+            if color[node] == 1:
+                raise ValueError("cycle")
+            if color[node] == 2:
+                return depth[node]
+            color[node] = 1
+            best = 0
+            for nxt in adj[node]:
+                best = max(best, 1 + visit(nxt))
+            color[node] = 2
+            depth[node] = best
+            return best
+
+        try:
+            return max(visit(node) for node in info["nodes"])
+        except ValueError:
+            return None
 
     def initial_state(self, num_games: int, device=None):
-        """按各模型 STATE_SIZES 和两个消息槽位构造零状态列表。"""
+        """按各模型 STATE_SIZES 和非零消息槽位构造零状态列表。"""
         return tuple(torch.zeros(num_games, size, device=device) for size in self._state_sizes)
 
     def zero_state(self, state):
@@ -238,6 +308,8 @@ class TeamLSTMWrapper(nn.Module):
 
     def select_state(self, state, indices):
         """按局下标选出子 batch 的 state（BPTT 按局分 minibatch 用）。"""
+        if len(state) == 0:
+            return ()
         idx = indices if torch.is_tensor(indices) else torch.as_tensor(indices, dtype=torch.long)
         idx = idx.to(state[0].device)
         return tuple(t[idx] for t in state)
@@ -271,8 +343,16 @@ class TeamLSTMWrapper(nn.Module):
         s1 = take(self._n_a1)
         cs0 = take(self._n_c0)
         cs1 = take(self._n_c1)
-        m0 = state[i]
-        m1 = state[i + 1]
+        if self._msg0_dim > 0:
+            m0 = state[i]
+            i += 1
+        else:
+            m0 = obs.new_empty((obs.shape[0], 0))
+        if self._msg1_dim > 0:
+            m1 = state[i]
+            i += 1
+        else:
+            m1 = obs.new_empty((obs.shape[0], 0))
         # 0 号看队友 1 号上一步的消息，1 号看 0 号上一步的消息
         x0 = torch.cat([obs[:, 0], m1], dim=-1)
         x1 = torch.cat([obs[:, 1], m0], dim=-1)
@@ -284,7 +364,12 @@ class TeamLSTMWrapper(nn.Module):
         logits1, msg1, s1n = net1(x1, s1)
         value0, _, cs0n = critic0(x0, cs0)
         value1, _, cs1n = critic1(x1, cs1)
-        new_state = tuple([*s0n, *s1n, *cs0n, *cs1n, msg0, msg1])
+        new_state = [*s0n, *s1n, *cs0n, *cs1n]
+        if self._msg0_dim > 0:
+            new_state.append(msg0)
+        if self._msg1_dim > 0:
+            new_state.append(msg1)
+        new_state = tuple(new_state)
         return {
             "logits0": logits0,
             "logits1": logits1,
@@ -325,6 +410,28 @@ class TeamLSTMWrapper(nn.Module):
 
     def evaluate(self, obs_seq, action_seq, done_seq, state):
         """对整段序列重放并重算 logprob/entropy/value；BPTT 的关键接口。"""
+        if self.bptt_horizon() == 0:
+            # 没有跨步状态和消息时，动作/价值逐步独立，直接按展平样本计算
+            T, G = obs_seq.shape[0], obs_seq.shape[1]
+            obs_flat = obs_seq.reshape(T * G, 2, OBS_DIM)
+            action_flat = action_seq.reshape(T * G, 2, 2)
+            x0, x1 = obs_flat[:, 0], obs_flat[:, 1]
+            net0 = self.models[self._player_indices[0]]
+            net1 = self.models[self._player_indices[1]]
+            critic0 = self.critics[self._critic_indices[0]]
+            critic1 = self.critics[self._critic_indices[1]]
+            logits0, _, _ = net0(x0, [])
+            logits1, _, _ = net1(x1, [])
+            value0, _, _ = critic0(x0, [])
+            value1, _, _ = critic1(x1, [])
+            out = self.postprocess({"logits0": logits0, "logits1": logits1}, action_flat)
+            value = 0.5 * (value0.flatten() + value1.flatten())
+            return {
+                "logprob": out["logprob"].reshape(T, G),
+                "entropy": out["entropy"].reshape(T, G),
+                "value": value.reshape(T, G),
+            }
+
         logprobs, entropies, values = [], [], []
         for t in range(obs_seq.shape[0]):
             raw = self._forward(obs_seq[t], done_seq[t], state)

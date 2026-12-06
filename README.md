@@ -86,8 +86,9 @@ python kit/play.py player.cpp --preflight
   `num_minibatches`、`update_epochs`、`clip_coef` 等）、评测、日志、检查点；
 - **仅普通 PPO（`ppo_soccer_ff.py`）**：`actor_model`、`critic_model`（任意内置模型名）；
 - **仅 TBPTT（`ppo_soccer_tbptt.py`）**：`player0_model`、`player1_model`、
-  `share_teammate_network`，`critic0_model`、`critic1_model`、`share_teammate_critic`（任意内置模型名），
-  以及 `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`。
+  `player0_msg_dim`、`player1_msg_dim`、`share_teammate_network`，`critic0_model`、`critic1_model`、
+  `share_teammate_critic`（任意内置模型名），以及 `use_tbptt`、`sequence_length`、`chunk_stride`、
+  `initial_steps`、`burn_in`。
 
 ## 对手
 
@@ -114,26 +115,36 @@ python kit/play.py player.cpp --preflight
   列表元素形状为 `(B, 宽度)`，外部按列表处理，不区分每个张量的语义。
 - 内置模型：`mlp`、`mlp_shallow`、`linear`（`STATE_SIZES = []`）；`lstm`、`lstm_small`
   （`STATE_SIZES = [128, 128]` 或 `[64, 64]`，手写单步 LSTM，不用 torch 内置 RNN）。
-- **Actor/Critic、两种模式、各模型名都通用**：Actor 只是 `out_dim=58, msg_dim=8`，Critic 只是
-  `out_dim=1, msg_dim=0`；任意模型名都可以填到任意角色上。
+- **Actor/Critic、两种模式、各模型名都通用**：Actor 输出 `out_dim=58`，消息维度由
+  `player0_msg_dim` / `player1_msg_dim` 决定；Critic 输出 `out_dim=1, msg_dim=0`。
   - 无状态模型放进 TBPTT：`STATE_SIZES = []`，状态列表不占槽位，只看当前输入；
   - 有状态模型放进普通 PPO：普通 PPO 每次传空状态列表，模型从固定零状态开始；
   - Critic/普通 PPO 不需要消息：msg 为空张量，不会被使用。
-- 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 按各模型 `STATE_SIZES` 和两个消息槽位
-  构造状态列表，统一处理清零、按局索引、burn-in 重放和 BPTT。
+- `player0_msg_dim` 表示 0 号球员发给 1 号和两名 Critic 的消息维度；`player1_msg_dim` 表示
+  1 号球员发给 0 号和两名 Critic 的消息维度。维度为 0 表示该方向不通信。
+  两个方向可以不同，非零时输入维度分别为 `48 + player1_msg_dim` 与 `48 + player0_msg_dim`。
+- 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 按各模型 `STATE_SIZES` 和
+  非零消息槽位构造状态列表，统一处理清零、按局索引、burn-in 重放和 BPTT。
+- `TeamLSTMWrapper.information_paths()` 返回模型间的跨步信息边和有状态模型；
+  `bptt_horizon()` 返回最大回看步数，存在循环状态或消息环时返回 None。
 - Actor 和 Critic 的配置：`player0/1_model` + `share_teammate_network`；
   `critic0/1_model` + `share_teammate_critic`。value 取两个队友 Critic 输出的平均。
-- `share_*` 为 `True` 时要求两个对应模型名相同（共享网络实例）；
-  不同名会直接拒绝运行，需要把对应 share 设为 `False`。
+- `share_*` 为 `True` 时要求两个对应模型名相同，并且两个消息维度相同；
+  不同名或消息维度不同会直接拒绝运行，需要把对应 share 设为 `False`。
 
 ## TBPTT
 
 `ppo_soccer_tbptt.py` 的固定接口和消息流在 `TeamLSTMWrapper` 的 docstring 中说明。关键点：
 
 - `state` 是张量列表，元素形状为 `(G, 宽度)`：
-  依次拼接 Actor0、Actor1、Critic0、Critic1 的 `STATE_SIZES`，最后是两个消息槽位；
+  依次拼接 Actor0、Actor1、Critic0、Critic1 的 `STATE_SIZES`，再拼接非零消息槽位；
   状态数量等于这些长度之和，不设上限；`done=1` 时自动清零该局状态；
-- 训练时消息由 Actor 模型输出确定性产生（8 维隐向量），下一步喂给队友；
+- 训练时消息由 Actor 模型输出确定性产生，下一步喂给对应队友和 Critic；
+- 训练器读取 `wrapper.bptt_horizon()` 自动收敛 BPTT 参数：
+  - 全部模型无状态且无消息边时，使用整段展平计算，不做序列重放；
+  - 有有限回看步数时，把分段长度限制在 `horizon + 1`，分段步长限制在不超过 horizon，
+    burn-in 限制在不超过 horizon，开头密集分段关闭；
+  - 存在循环状态或消息环时，保留用户配置的 `sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；
 - `use_tbptt=False`：整个 `num_steps` 一次反传；
 - `use_tbptt=True`：按 `sequence_length` 长度、`chunk_stride` 步长分段反传，段间 state detach，
   每段前用 `burn_in` 步无梯度重建状态（`burn_in=0` 时非首段冷启动）；
@@ -142,7 +153,8 @@ python kit/play.py player.cpp --preflight
 - `initial_steps`：前若干步每一步都作为段起点，不按 `chunk_stride` 跨步，用于加强初始状态附近的分段覆盖；
   要求 `0 <= initial_steps <= num_steps`，默认 0；
 - BPTT minibatch 按“局”划分，要求 `num_games % num_minibatches == 0`；
-- 导出到 C++ 时，单进程协议只有 1 字节 `MSG`，生成器会把 8 维消息近似成 8 个符号位。
+- 导出到 C++ 时，单进程协议只有 1 字节 `MSG`，默认 8 维消息会近似成 8 个符号位；
+  `player0_msg_dim` / `player1_msg_dim` 取 8 以外数值时，当前不自动导出，需要自行实现转换。
 
 ## 检查点与续训
 

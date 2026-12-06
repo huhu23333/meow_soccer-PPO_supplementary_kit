@@ -5,9 +5,10 @@
 - 两名队友各自的循环状态 + 互相传递的消息放进同一条序列，默认对整段序列重放（BPTT）；
   config.use_tbptt=True 时按 sequence_length 长度、chunk_stride 步长分段反传，用 burn_in 预热状态；
   initial_steps 控制开头多少步逐起步分块（截断 TBPTT）；
-  因此梯度会穿过「0 号发出的消息 -> 1 号后续决策」和「1 号 -> 0 号」这两条信息流；
+  存在消息边时梯度沿传播路径穿过发送者的消息与接收者的后续决策；
   训练器按两名队友的整体联合策略处理；
 - 两个队友的 Actor 可以共用（config 里 player0_model == player1_model），也可以分别指定；
+  消息方向由 player0_msg_dim / player1_msg_dim 分别控制，0 表示该方向不通信；
   Critic 已从 Actor 中拆出来：critic0_model / critic1_model 分别配置，
   share_teammate_critic 控制两个队友是否共用一个 Critic；value 取两名队友 Critic 的平均；
 - 模型走统一接口（training/models.py）：任意内置模型都可以当 Actor/Critic；
@@ -22,13 +23,15 @@
     value(obs_pair, done, state) -> (G,)
     deterministic_action(obs_pair, done, state) -> (action, 新 state)
 其中 obs_pair 是 (G, 2, OBS_DIM)，action 是 (G, 2, 2)（move/kick），done 是 (G,)；
-状态列表长度由各模型 STATE_SIZES 和两个消息槽位决定；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
+状态列表长度由各模型 STATE_SIZES 和非零消息槽位决定；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
 
 实现说明：
 - BPTT 的 minibatch 按「局」划分，要求 num_games 能被 num_minibatches 整除；
 - 截断 TBPTT 的 sequence_length / chunk_stride / initial_steps / burn_in 在 config 的「仅 TBPTT」分区里配置；
   chunk_stride 小于 sequence_length 时相邻段重叠，重叠步按覆盖次数分摊 loss 权重；
   initial_steps 指定的开头步数按步长 1 启动分块；
+- 训练器读取 wrapper.bptt_horizon()：返回 0 时使用整段展平计算，返回有限值时收紧分段长度、步长、
+  burn-in 与开头密集段，返回 None 时保留用户配置；
 - 每轮迭代的 global_step 按 2 * num_games 累加（与 config 里 total_timesteps 的口径一致）；
 - 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的状态和消息（环境重新开局，状态清零）；
 - 目前消息只在训练/评测进程内部传递，还没有导出成 C++ player 之间的协议消息。
@@ -74,6 +77,20 @@ def validate_config(cfg: Config) -> None:
             "share_teammate_critic=True 时要求 critic0_model == critic1_model；"
             f"当前 critic0_model={cfg.critic0_model!r} != critic1_model={cfg.critic1_model!r}。"
             "要分别使用两个 Critic，请把 share_teammate_critic 改为 False。"
+        )
+    if cfg.player0_msg_dim < 0 or cfg.player1_msg_dim < 0:
+        raise SystemExit(
+            f"消息维度必须非负，当前 player0_msg_dim={cfg.player0_msg_dim}, player1_msg_dim={cfg.player1_msg_dim}"
+        )
+    if cfg.share_teammate_network and cfg.player0_model == cfg.player1_model and cfg.player0_msg_dim != cfg.player1_msg_dim:
+        raise SystemExit(
+            "共享 Actor 要求 player0_msg_dim == player1_msg_dim，当前 "
+            f"{cfg.player0_msg_dim} != {cfg.player1_msg_dim}；请改为分别建网络或统一消息维度。"
+        )
+    if cfg.share_teammate_critic and cfg.critic0_model == cfg.critic1_model and cfg.player0_msg_dim != cfg.player1_msg_dim:
+        raise SystemExit(
+            "共享 Critic 要求 player0_msg_dim == player1_msg_dim，当前 "
+            f"{cfg.player0_msg_dim} != {cfg.player1_msg_dim}；请改为分别建网络或统一消息维度。"
         )
     if len(cfg.train_opponents) != len(cfg.train_opp_games):
         raise SystemExit("train_opponents 与 train_opp_games 长度不一致")
@@ -273,8 +290,41 @@ def run(cfg: Config = CONFIG) -> None:
         critic0_model=cfg.critic0_model,
         critic1_model=cfg.critic1_model,
         share_critic=cfg.share_teammate_critic,
+        msg0_dim=cfg.player0_msg_dim,
+        msg1_dim=cfg.player1_msg_dim,
     ).to(device)
     optimizer = optim.Adam(wrapper.parameters(), lr=cfg.learning_rate, eps=1e-5)
+
+    horizon = wrapper.bptt_horizon()
+    if cfg.use_tbptt:
+        if horizon is None:
+            seq_chunk = cfg.sequence_length
+            stride = cfg.chunk_stride
+            burn_in_eff = cfg.burn_in
+            initial_steps_eff = cfg.initial_steps
+        elif horizon == 0:
+            seq_chunk = num_steps
+            stride = num_steps
+            burn_in_eff = 0
+            initial_steps_eff = 0
+        else:
+            seq_chunk = min(cfg.sequence_length, horizon + 1)
+            stride = max(
+                1,
+                min(cfg.chunk_stride, max(seq_chunk - 1, 1), horizon),
+            )
+            burn_in_eff = min(cfg.burn_in, horizon)
+            initial_steps_eff = 0
+    else:
+        seq_chunk = num_steps
+        stride = num_steps
+        burn_in_eff = 0
+        initial_steps_eff = 0
+    print(
+        f"[tbptt] horizon={horizon} sequence_length={seq_chunk} chunk_stride={stride} "
+        f"burn_in={burn_in_eff} initial_steps={initial_steps_eff}",
+        flush=True,
+    )
 
     if checkpoint is not None:
         saved_models = checkpoint.get("models") or {}
@@ -381,19 +431,11 @@ def run(cfg: Config = CONFIG) -> None:
         flat_inds = np.arange(num_steps * num_games).reshape(num_steps, num_games)
         game_inds = np.arange(num_games)
 
-        # use_tbptt=False：整段 num_steps 一次反传；
-        # use_tbptt=True：按 sequence_length 长度、chunk_stride 步长分段反传；
-        # 段间 state detach，段前用 burn_in 步重建状态；重叠步按覆盖次数分摊 loss 权重。
-        if cfg.use_tbptt:
-            seq_chunk = cfg.sequence_length
-            stride = cfg.chunk_stride
-        else:
-            seq_chunk = num_steps
-            stride = num_steps
+        # 分段长度、步长、burn_in、开头密集步数由包装器给出的信息传播路径自动收敛。
         chunk_starts = list(range(0, num_steps, stride))
-        if cfg.use_tbptt and cfg.initial_steps > 0:
+        if cfg.use_tbptt and initial_steps_eff > 0:
             # 开头 initial_steps 步按步长 1 启动分块，不按 chunk_stride 跨步
-            chunk_starts = sorted(set(chunk_starts) | set(range(0, cfg.initial_steps)))
+            chunk_starts = sorted(set(chunk_starts) | set(range(0, initial_steps_eff)))
         coverage = torch.zeros(num_steps, device=device)
         for chunk_start in chunk_starts:
             coverage[chunk_start : min(chunk_start + seq_chunk, num_steps)] += 1.0
@@ -422,7 +464,7 @@ def run(cfg: Config = CONFIG) -> None:
                         chunk_state = mb_state0
                     else:
                         # burn_in >= 段起点 -> 从 rollout 起点精确重放；否则从 s-burn_in 的零状态重放 burn_in 步
-                        begin = max(0, chunk_start - cfg.burn_in)
+                        begin = max(0, chunk_start - burn_in_eff)
                         chunk_state = mb_state0 if begin == 0 else wrapper.zero_state(mb_state0)
                         if chunk_start > begin:
                             chunk_state = wrapper.advance_state(

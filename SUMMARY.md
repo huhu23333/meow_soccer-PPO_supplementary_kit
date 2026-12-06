@@ -11,7 +11,8 @@
 |---|---|---|
 | 配置化训练入口 | `training/config.py` | 全部参数集中在一个 dataclass，训练脚本不接收命令行参数；配置按“共用 / 仅前馈 PPO / 仅 TBPTT”分区 |
 | 普通 PPO 训练 | `training/ppo_soccer_ff.py` | 每名球员独立策略（默认前馈；任意内置模型都可选，循环模型在该模式下退化为固定零状态）；支持多对手、TensorBoard、周期评测、检查点/续训 |
-| 双队友整体训练 | `training/ppo_soccer_tbptt.py` | 两名队友的 Actor/Critic 循环状态和互传消息放在同一条序列里做 BPTT，训练器按一个整体处理 |
+| 双队友整体训练 | `training/ppo_soccer_tbptt.py` | 两名队友的 Actor/Critic 循环状态和互传消息放在同一条序列里做 BPTT，训练器按一个整体处理；两个方向的消息维度可分别配置 |
+| 依赖路径与自动收缩 | `training/wrapper.py` + `training/ppo_soccer_tbptt.py` | 包装器给出跨步信息传播路径和 `bptt_horizon()`；训练器据此限制分段长度、步长、burn-in 与开头密集段，无跨步依赖时使用展平计算 |
 | 统一模型接口 | `training/models.py` | 所有模型统一为 `build_model(name, in_dim, out_dim, out_std, msg_dim)` + `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 列表声明跨步状态张量宽度，无状态模型为空列表，循环模型按需要填写任意数量 |
 | 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
 | Critic 独立配置 | `training/config.py` + `training/wrapper.py` | BPTT 的 Critic 从 Actor 中拆出，`critic0_model/critic1_model` 分别配置，`share_teammate_critic` 控制是否共用；value 取两个 Critic 平均 |
@@ -31,9 +32,9 @@
 |---|---|---|
 | 训练超参/局数/对手/评测/日志/检查点 | `training/config.py` | 唯一参数入口；注意共用参数与两个脚本专属参数的分区 |
 | 模型结构 | `training/models.py` | 在 `MODEL_CLASSES` 注册新模型；统一实现 `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 声明跨步状态宽度（空列表表示无状态），`msg_dim=0` 返回空消息 |
-| BPTT 的 Actor/Critic 选择 | `training/config.py` | `player0/1_model` + `share_teammate_network`；`critic0/1_model` + `share_teammate_critic`；所有内置模型名可任填 Actor/Critic；share 为 True 时要求同名 |
+| BPTT 的 Actor/Critic 选择 | `training/config.py` | `player0/1_model` + `player0/1_msg_dim` + `share_teammate_network`；`critic0/1_model` + `share_teammate_critic`；所有内置模型名可任填 Actor/Critic；share 为 True 时要求同名且消息维度相同 |
 | 前处理/后处理/reset | `training/wrapper.py` | `preprocess`、`postprocess`、`reset` 可改；训练器只依赖 `act/evaluate/value/deterministic_action` 的固定输出键 |
-| 队友消息的语义/形式 | `training/wrapper.py` | 当前是 8 维确定性隐向量；可改为离散消息、接入 env msg 通道等，但要保持 `state`/接口契约 |
+| 队友消息的语义/形式 | `training/wrapper.py` | `player0_msg_dim` / `player1_msg_dim` 控制两个方向的消息维度，0 表示该方向不通信；当前为确定性隐向量，可改为离散消息或接入 env msg 通道，保持 `state`/接口契约 |
 | 对手列表与解析 | `training/opponents.py` | 增删对手名/程序路径；外部 bot 仍按 `kit/RULES.md` 协议执行，不修改 kit |
 | 奖励塑形/评测指标 | `training/ppo_soccer_ff.py` / `training/ppo_soccer_tbptt.py` | 环境奖励塑形系数在 config；指标列表 `EVAL_TB_METRICS` 和评测统计可扩展 |
 | TBPTT 分段策略 | `training/config.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；改 `num_steps` 会同时影响 rollout 长度和 BPTT 上限 |
@@ -44,16 +45,16 @@
 - **kit 不改**：所有新功能都在 `training/`；不要为了训练去改 `kit/`，否则线上裁判/本地评测可能不一致。
 - **对手依赖**：`ep8_*` 需要 `ep8_bots/`，`ep13_*` 需要 `ep13_bots/`；只用 `builtin_*` 时不需要外部 bot 文件。
   `ep8_roles` 没有对应可执行文件，复用内置 roles。
-- **共享网络约束**：`share_teammate_network=True` 时必须 `player0_model == player1_model`；
-  `share_teammate_critic=True` 时必须 `critic0_model == critic1_model`；
-  想分别建两个网络请设为 `False`（同名也可以建两套独立权重）。
+- **共享网络约束**：`share_teammate_network=True` 时必须 `player0_model == player1_model` 且
+  `player0_msg_dim == player1_msg_dim`；`share_teammate_critic=True` 时必须
+  `critic0_model == critic1_model` 且消息维度相同；想分别建两个网络请设为 `False`。
 - **TBPTT 检查点格式**：统一模型接口后新版 TBPTT 检查点为 format 3，旧版（Critic 在 Actor 内/旧模型键）不再兼容。
 - **TBPTT 导出近似**：训练消息是连续的，单进程协议只有 1 字节 `MSG`，导出器用 8 个符号位近似；
   如需严格一致，需要把训练消息改成离散/符号消息或自定义导出。
 - **检查点格式**：普通 PPO 与 TBPTT 的 `.pt` 不通用，`resume_from` 不要混指；
   TBPTT 续训不恢复 Actor/Critic 的状态/消息（无状态模型没有状态；环境重新开局）。
 - **导出组合**：普通 PPO 目前自动导出前馈 actor，TBPTT 自动导出 LSTM actor；
-  其它组合（如普通 PPO 选 LSTM、TBPTT 选 MLP actor）训练支持但需自行实现导出。
+  其它组合（如普通 PPO 选 LSTM、TBPTT 选 MLP actor、非 8 维消息）训练支持但需自行实现导出。
 - **提交上限**：262,144 Unicode 字符 / 1 MiB UTF-8；默认 `f16` 编码下 TBPTT 双网络通常可放入，
   `f32` 可能超限；导出脚本会报错并建议 `i8/f16`。
 

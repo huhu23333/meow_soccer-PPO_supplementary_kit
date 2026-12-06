@@ -127,6 +127,10 @@ class Config:
     """0 号队友的 Actor 模型名（任意内置模型；MLP 的 STATE_SIZES 为空列表）"""
     player1_model: str = "lstm"
     """1 号队友的 Actor 模型名"""
+    player0_msg_dim: int = 8
+    """0 号队友向外发送的消息维度；0 表示不发送消息，队友与 Critic 的输入不拼接该消息"""
+    player1_msg_dim: int = 8
+    """1 号队友向外发送的消息维度；0 表示不发送消息"""
     share_teammate_network: bool = True
     """True 时必须 player0_model == player1_model，两名队友共用同一个 Actor 实例（共享权重）；
     True 但两个模型名不同会直接拒绝运行；
