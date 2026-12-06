@@ -62,6 +62,16 @@ class Config:
     critic_model: str = "mlp"
     """Critic 使用的模型名（同上）；隐藏层宽度写死在 training/models.py 的模型类里"""
 
+    # ---------------- LSTM / 队友通信（ppo_atari_lstm.py） ----------------
+    player0_model: str = "lstm"
+    """ppo_atari_lstm.py 里 0 号队友使用的循环模型名（见 training/models.py 的循环模型列表）"""
+    player1_model: str = "lstm"
+    """1 号队友的循环模型名"""
+    share_teammate_network: bool = True
+    """True 时必须 player0_model == player1_model，两名队友共用同一个网络实例（共享权重）；
+    True 但两个模型名不同会直接拒绝运行；
+    False 时分别建两个网络（同名也建两套独立权重）"""
+
     # ---------------- PPO ----------------
     total_timesteps: int = 3_000_000_000
     learning_rate: float = 2.5e-4
