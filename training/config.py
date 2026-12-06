@@ -114,7 +114,7 @@ class Config:
     """检查点目录（相对本文件所在目录）"""
     save_every_iters: int = 200
     """每多少轮保存一次 .pt（0 = 只在训练结束时保存）"""
-    resume_from: str = "/media/huhu233/Data2/AI2/meow-ai-arena/manual_supervised/soccer/training/checkpoints/ppo_soccer_iter0002700.pt"
+    resume_from: str = "/media/huhu233/Data2/AI2/meow-ai-arena/manual_supervised/soccer/training/checkpoints/ppo_soccer_iter0003400.pt"
     """从哪个 .pt 恢复训练（模型 / 优化器 / 轮数）；空串 = 从头训练。
     续训不恢复随机数状态，config 未修改时结果与不中断训练统计一致。相对路径按本文件所在目录解析。"""
 
