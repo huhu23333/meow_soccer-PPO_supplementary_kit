@@ -1,0 +1,44 @@
+{
+  "game_id": "soccer_2v2",
+  "engine_version": "soccer2v2-v2",
+  "compiler": "g++ -std=c++17 -O2 -static -s -ftemplate-depth=128 -fconstexpr-depth=128 -fconstexpr-ops-limit=10000000 -fmax-errors=20 -fno-diagnostics-show-caret -Werror=return-type",
+  "server": "https://arena.meowllm.top",
+  "maps": [
+    "stadium"
+  ],
+  "levels": [
+    "baseline",
+    "midfield",
+    "sparring"
+  ],
+  "compile_flags": [
+    "-std=c++17",
+    "-O2",
+    "-static",
+    "-s",
+    "-ftemplate-depth=128",
+    "-fconstexpr-depth=128",
+    "-fconstexpr-ops-limit=10000000",
+    "-fmax-errors=20",
+    "-fno-diagnostics-show-caret",
+    "-Werror=return-type"
+  ],
+  "limits": {
+    "max_source_chars": 262144,
+    "max_source_bytes": 1048576,
+    "compile_cpu_sec": 60,
+    "compile_wall_sec": 90,
+    "step_cpu_ms": 10,
+    "first_cpu_ms": 1000,
+    "step_wall_ms": 1000,
+    "first_wall_ms": 5000,
+    "max_timeouts": 30,
+    "match_cpu_limit_sec": 15.0,
+    "match_wall_limit_sec": 60.0,
+    "mem_mb": 1024,
+    "stack_mb": 64,
+    "steps": 1200,
+    "stall_steps": 300,
+    "stderr_max_bytes": 16384
+  }
+}
