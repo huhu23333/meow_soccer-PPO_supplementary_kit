@@ -15,26 +15,93 @@
     "logprob" (num_envs,)          —— PPO 旧策略 log 概率
     "entropy" (num_envs,)          —— PPO 熵
     "value"   (num_envs,)          —— 状态价值
+evaluate 还可返回 supervised_losses：名称到逐样本损失的映射，供训练器加权并反传。
 若需要维护辅助历史状态，可在 preprocess/postprocess 里更新，并在 reset() 里清空。
 """
 from __future__ import annotations
 
 import sys
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
 from torch.distributions.categorical import Categorical
 
-from config import TRAIN
+if __package__:
+    from .config import TRAIN
+    from .models import MSG_DIM, build_model
+else:
+    from config import TRAIN
+    from models import MSG_DIM, build_model
 
 if str(TRAIN) not in sys.path:
     sys.path.insert(0, str(TRAIN))
 
-from models import MSG_DIM, build_model  # noqa: E402
 from soccer_env import N_KICK, N_MOVE, OBS_DIM  # noqa: E402
 
 
-class Wrapper(nn.Module):
+def supervised_loss_terms(output: Mapping) -> dict[str, torch.Tensor]:
+    """读取 evaluate 的可选监督损失。缺少 supervised_losses 时返回空字典。
+
+    每个非空名称对应与 logprob 同设备的浮点张量。标量扩张为每个样本的同一项，
+    其余张量须与 logprob 形状完全一致。返回值保留原张量的计算图和精度。
+    """
+    losses = output.get("supervised_losses", {})
+    if not isinstance(losses, Mapping):
+        raise TypeError("supervised_losses 必须是名称到损失张量的映射")
+    if not losses:
+        return {}
+    reference = output["logprob"]
+    if not isinstance(reference, torch.Tensor):
+        raise TypeError("logprob 必须是用于校验监督损失形状和设备的张量")
+    terms = {}
+    for name, loss in losses.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"supervised_losses 的名称必须是非空字符串，收到 {name!r}")
+        if not isinstance(loss, torch.Tensor) or not loss.is_floating_point():
+            raise TypeError(f"监督损失 {name!r} 必须是浮点张量")
+        if loss.device != reference.device:
+            raise ValueError(f"监督损失 {name!r} 在 {loss.device}，logprob 在 {reference.device}")
+        if loss.ndim == 0:
+            loss = loss.expand_as(reference)
+        elif loss.shape != reference.shape:
+            raise ValueError(f"监督损失 {name!r} 形状为 {tuple(loss.shape)}，需要标量或 {tuple(reference.shape)}")
+        terms[name] = loss
+    return terms
+
+
+def _greedy_move_kick(logits):
+    move = logits[:, :N_MOVE].argmax(dim=1)
+    kick = logits[:, N_MOVE : N_MOVE + N_KICK].argmax(dim=1)
+    return torch.stack((move, kick), dim=-1)
+
+
+class _SupervisedWrapper(nn.Module):
+    def supervised_losses(self, obs, action, actor_out, value) -> dict[str, torch.Tensor]:
+        """在子类覆盖此方法，从原始观测和回放动作构造标签，返回各项逐样本损失。
+
+        仅 evaluate 调用。输入均在模型设备上，actor_out 和 value 来自本次前向，保留梯度。
+        普通 PPO 的四个形状为 (B,OBS)、(B,2)、(B,D)、(B,)；双队友为 (G,2,OBS)、
+        (G,2,2)、(G,2,D)、(G,)，逐局返回一项。无跨步依赖时 G 包含展平的所有时间步。
+        D 包含动作 logit 和用户追加的输出。启用钩子后，双队友包装器从 _forward 返回的
+        logits0、logits1 合成 actor_out；默认路径直接将 _forward 结果交给 postprocess。
+        返回字典的值为标量或形状 (B,)/(G,) 的浮点张量。
+        同一批内可让缺少标签的样本贡献零。双队友循环重放时，某一步整批省略的项自动补零，
+        保留该步在训练分母中的样本数。例如普通 PPO 追加一维预测后，可返回
+        {"ball_x": (actor_out[:, N_MOVE + N_KICK] - obs[:, 20]).square()}。
+        """
+        return {}
+
+    def _has_supervised_hook(self):
+        # 实例上单独安装的可调用对象也应启用钩子。
+        return getattr(self.supervised_losses, "__func__", None) is not _SupervisedWrapper.supervised_losses
+
+    def _supervised_terms(self, output, obs, action, actor_out):
+        losses = self.supervised_losses(obs, action, actor_out, output["value"])
+        return supervised_loss_terms({"logprob": output["logprob"], "supervised_losses": losses})
+
+
+class Wrapper(_SupervisedWrapper):
     # 包装器声明的模型输入/输出维度；模型构造时据此自动建立输入头 / 输出头
     INPUT_DIM = OBS_DIM
     ACTOR_OUT_DIM = N_MOVE + N_KICK
@@ -70,7 +137,7 @@ class Wrapper(nn.Module):
     def postprocess(self, actor_out, action=None):
         """模型原始输出 -> 固定键 dict。当前实现：58 个 logit 拆成移动/踢球两个 Categorical。"""
         move_probs = Categorical(logits=actor_out[:, :N_MOVE])
-        kick_probs = Categorical(logits=actor_out[:, N_MOVE:])
+        kick_probs = Categorical(logits=actor_out[:, N_MOVE : N_MOVE + N_KICK])
         if action is None:
             action = torch.stack([move_probs.sample(), kick_probs.sample()], dim=-1)
         move, kick = action[..., 0].long(), action[..., 1].long()
@@ -90,11 +157,24 @@ class Wrapper(nn.Module):
         return out
 
     def evaluate(self, obs, action, device=None):
-        """对给定动作重算 logprob/entropy/value（PPO 更新用）。"""
+        """对回放动作计算 logprob/entropy/value 及可选监督损失，每项形状为 (B,)。"""
+        with_supervision = self._has_supervised_hook()
+        if with_supervision:
+            # 原始观测作为标签来源，允许自定义预处理原地变换输入。
+            raw_obs = torch.as_tensor(obs, device=next(self.parameters()).device if device is None else device)
+            obs = raw_obs.clone()
         x = self.preprocess(obs, device)
         actor_out, _, _ = self.pi(x, [])
+        if with_supervision:
+            raw_action = torch.as_tensor(action, device=actor_out.device)
+            raw_actor = actor_out
+            actor_out, action = raw_actor.clone(), raw_action.clone()
         out = self.postprocess(actor_out, action)
         out["value"] = self.vf(x, [])[0].flatten()
+        if with_supervision:
+            terms = self._supervised_terms(out, raw_obs, raw_action, raw_actor)
+            if terms:
+                out["supervised_losses"] = terms
         return out
 
     def value(self, obs, device=None):
@@ -105,7 +185,7 @@ class Wrapper(nn.Module):
         """确定性动作（评测用）：对移动、踢球 logit 分别取 argmax。"""
         x = self.preprocess(obs, device)
         logits = self.pi(x, [])[0]
-        return torch.stack([logits[:, :N_MOVE].argmax(dim=1), logits[:, N_MOVE:].argmax(dim=1)], dim=-1)
+        return _greedy_move_kick(logits)
 
     # ---------------- 与环境同步的 reset ----------------
     def reset(self):
@@ -113,7 +193,7 @@ class Wrapper(nn.Module):
         return None
 
 
-class TeamLSTMWrapper(nn.Module):
+class TeamLSTMWrapper(_SupervisedWrapper):
     """两名队友作为一个整体训练的 LSTM 策略包装器（供 ppo_soccer_tbptt.py 使用）。
 
     训练器按两名队友的整体联合策略处理：两名队友的输入、循环状态、动作和互相传递的消息
@@ -136,7 +216,7 @@ class TeamLSTMWrapper(nn.Module):
                   "value": (G,), "state": 新 state}
         evaluate(obs_seq, action_seq, done_seq, state0)：
             obs_seq (T,G,2,OBS_DIM)、action_seq (T,G,2,2)、done_seq (T,G)，
-            按同一套前向重放整段序列（BPTT），返回 {"logprob","entropy","value"}，形状 (T,G)
+            重放整段序列（BPTT），返回逐局 logprob、entropy、value 及可选的具名监督损失，形状均为 (T,G)
         value(obs_pair, done, state) -> (G,) 价值
         deterministic_action(obs_pair, done, state) -> (action, 新 state)，评测用 argmax
 
@@ -385,9 +465,9 @@ class TeamLSTMWrapper(nn.Module):
     def postprocess(self, raw, action=None):
         """把两个队友的 58 维 logit 拆成移动/踢球两个 Categorical；返回固定键。"""
         move0 = Categorical(logits=raw["logits0"][:, :N_MOVE])
-        kick0 = Categorical(logits=raw["logits0"][:, N_MOVE:])
+        kick0 = Categorical(logits=raw["logits0"][:, N_MOVE : N_MOVE + N_KICK])
         move1 = Categorical(logits=raw["logits1"][:, :N_MOVE])
-        kick1 = Categorical(logits=raw["logits1"][:, N_MOVE:])
+        kick1 = Categorical(logits=raw["logits1"][:, N_MOVE : N_MOVE + N_KICK])
         if action is None:
             action = torch.stack(
                 [
@@ -413,42 +493,59 @@ class TeamLSTMWrapper(nn.Module):
         return out
 
     def evaluate(self, obs_seq, action_seq, done_seq, state):
-        """对整段序列重放并重算 logprob/entropy/value；BPTT 的关键接口。"""
+        """重放训练序列；logprob、entropy、value 和每项可选监督损失均为 (T,G)。"""
+        T, G = obs_seq.shape[:2]
         if self.bptt_horizon() == 0:
-            # 没有跨步状态和消息时，动作/价值逐步独立，直接按展平样本计算
-            T, G = obs_seq.shape[0], obs_seq.shape[1]
-            obs_flat = obs_seq.reshape(T * G, 2, OBS_DIM)
-            action_flat = action_seq.reshape(T * G, 2, 2)
-            raw = self._forward(obs_flat, done_seq.reshape(-1), state)
-            out = self.postprocess(raw, action_flat)
-            return {
-                "logprob": out["logprob"].reshape(T, G),
-                "entropy": out["entropy"].reshape(T, G),
-                "value": raw["value"].reshape(T, G),
-            }
+            # 相互独立的时间步并成一批，普通和辅助目标共用同一次前向。
+            obs_seq = obs_seq.reshape(1, T * G, *obs_seq.shape[2:])
+            action_seq = action_seq.reshape(1, T * G, *action_seq.shape[2:])
+            done_seq = done_seq.reshape(1, T * G)
 
-        logprobs, entropies, values = [], [], []
+        fields = {name: [] for name in ("logprob", "entropy", "value")}
+        losses_by_step = []
+        examples = {}
+        with_supervision = self._has_supervised_hook()
+        if with_supervision:
+            device = next(self.parameters()).device
         for t in range(obs_seq.shape[0]):
-            raw = self._forward(obs_seq[t], done_seq[t], state)
-            out = self.postprocess(raw, action_seq[t])
-            logprobs.append(out["logprob"])
-            entropies.append(out["entropy"])
-            values.append(raw["value"])
+            obs, action = obs_seq[t], action_seq[t]
+            if with_supervision:
+                raw_obs = torch.as_tensor(obs, device=device)
+                obs = raw_obs.clone()
+            raw = self._forward(obs, done_seq[t], state)
+            if with_supervision:
+                actor_out = torch.stack((raw["logits0"], raw["logits1"]), dim=1)
+                raw_action = torch.as_tensor(action, device=actor_out.device)
+                action = raw_action.clone()
+            out = self.postprocess(raw, action)
+            out["value"] = raw["value"]
+            for name, rows in fields.items():
+                rows.append(out[name])
+            if with_supervision:
+                terms = self._supervised_terms(out, raw_obs, raw_action, actor_out)
+                losses_by_step.append(terms)
+                examples.update(terms)
             state = raw["state"]
-        return {"logprob": torch.stack(logprobs), "entropy": torch.stack(entropies), "value": torch.stack(values)}
+
+        def time_by_game(rows):
+            batch = rows[0] if len(rows) == 1 else torch.stack(rows)
+            return batch.reshape(T, G)
+
+        result = {name: time_by_game(rows) for name, rows in fields.items()}
+        if examples:
+            supervised = {}
+            for name, example in examples.items():
+                rows = [terms[name] if name in terms else torch.zeros_like(example) for terms in losses_by_step]
+                supervised[name] = time_by_game(rows)
+            result["supervised_losses"] = supervised
+        return result
 
     def value(self, obs_pair, done, state, device=None):
         return self._forward(obs_pair, done, state)["value"]
 
     def deterministic_action(self, obs_pair, done, state, device=None, *, protocol_messages=False):
         raw = self._forward(obs_pair, done, state)
-        action = torch.stack(
-            [
-                torch.stack([raw["logits0"][:, :N_MOVE].argmax(1), raw["logits0"][:, N_MOVE:].argmax(1)], dim=-1),
-                torch.stack([raw["logits1"][:, :N_MOVE].argmax(1), raw["logits1"][:, N_MOVE:].argmax(1)], dim=-1),
-            ],
-            dim=1,
-        )
+        action = torch.stack((_greedy_move_kick(raw["logits0"]), _greedy_move_kick(raw["logits1"])), dim=1)
         state = raw["state"]
         if protocol_messages:
             # 导出器用每一位表示一维消息的符号，首次观测仍由 initial_state 提供全零。

@@ -16,7 +16,7 @@
 | 统一模型接口 | `training/models.py` | 所有模型统一为 `build_model(name, in_dim, out_dim, out_std, msg_dim)` + `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 列表声明跨步状态张量宽度，无状态模型为空列表，循环模型按需要填写任意数量 |
 | 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
 | Critic 独立配置 | `training/config.py` + `training/wrapper.py` | BPTT 的 Critic 从 Actor 中拆出，`critic0_model/critic1_model` 分别配置，`share_teammate_critic` 控制是否共用；value 取两个 Critic 平均 |
-| 包装器抽象 | `training/wrapper.py` | `Wrapper`（前馈）与 `TeamLSTMWrapper`（双队友 + 消息）；约定前处理/后处理/reset 和固定输出键 |
+| 包装器抽象 | `training/wrapper.py` | `Wrapper` 与 `TeamLSTMWrapper` 约定前处理、后处理、reset 和输出键，可在 `supervised_losses` 中返回随 PPO 一起反传的具名监督项 |
 | 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in` 可配置；段间 state detach，从预热起点的采样状态无梯度重放；重叠段按覆盖次数分摊 loss 权重；开头若干步可逐起步分块 |
 | 35 个对手的统一配组 | `training/opponents.py` | `builtin_*`（4，内置）、`ep8_*`（16，`ep8_bots/`）、`ep13_*`（15，`ep13_bots/`）；自动解析、外部 bot 进程协议驱动 |
 | 多对手训练/评测 | `training/config.py` | `train_opponents/train_opp_games` 按局分配；`eval_opponents` 每个对手各打 `eval_games` 局，TB 里同一指标按对手叠线 |
@@ -36,7 +36,8 @@
 | 前处理/后处理/reset | `training/wrapper.py` | `preprocess`、`postprocess`、`reset` 可改；训练器只依赖 `act/evaluate/value/deterministic_action` 的固定输出键 |
 | 队友消息的语义/形式 | `training/wrapper.py` | `player0_msg_dim` / `player1_msg_dim` 控制两个方向的消息维度，0 表示该方向不通信；当前为确定性隐向量，可改为离散消息或接入 env msg 通道，保持 `state`/接口契约 |
 | 对手列表与解析 | `training/opponents.py` | 增删对手名/程序路径；外部 bot 仍按 `kit/RULES.md` 协议执行，不修改 kit |
-| 奖励塑形/评测指标 | `training/ppo_soccer_ff.py` / `training/ppo_soccer_tbptt.py` | 环境奖励塑形系数在 config；指标列表 `EVAL_TB_METRICS` 和评测统计可扩展 |
+| 训练奖励 | `training/reward.py` | 注册 `fn(step, shaping)`，通过 `Config.reward_fn` 选择。返回每局两人的奖励，双队友策略使用队内平均值 |
+| 评测指标 | `training/ppo_soccer_ff.py` | 两个训练器共用 `evaluate_games` 与 `EVAL_TB_METRICS`，胜平负来自官方终局比分 |
 | TBPTT 分段策略 | `training/config.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；改 `num_steps` 会同时影响 rollout 长度和 BPTT 上限 |
 | 自定义包装器导出 | `training/export_player.py` | 内置模型/包装器已适配；自定义包装器需自行实现转换，20 bit/字符的编码/解码代码可复用 |
 

@@ -13,6 +13,8 @@
   传空状态列表、msg_dim=0（循环模型在此模式下从固定零状态开始）。前处理 / 后处理 / reset 在
   training/wrapper.py 的 Wrapper 包装器里，模型的输入输出维度由包装器声明自动确定。
   续训时结构或输入输出尺寸不一致会拒绝启动；仅名称不同、或旧检查点没有记录模型名时，都会在 CLI 询问是否确认转换。
+- evaluate 可返回具名的 supervised_losses，各项按样本求平均并随 PPO 一次反传。
+- 训练奖励通过 config.reward_fn 选择，逐步数据和计算接口见 training/reward.py。
 - TensorBoard 的 charts/steps 同时记录当前 global_step（斜率 1 的直线）与 total_timesteps（水平线）。
 - 每 eval_every_iters 轮（iter）在当前轮更新结束后评测一次：对 eval_opponents 里每个对手各打 eval_games 局，
   把进球 / 失球 / 胜平负等写入 TensorBoard；同一指标的不同对手曲线叠在一张图上（评测不消耗训练 RNG）。
@@ -43,16 +45,25 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from checkpoint_io import atomic_output, read_checkpoint  # noqa: E402
-from config import CONFIG, HERE, TRAIN, Config, validate_common_config  # noqa: E402
-from models import model_structure  # noqa: E402
+if __package__:
+    from .checkpoint_io import atomic_output, read_checkpoint
+    from .config import CONFIG, HERE, TRAIN, Config, validate_common_config
+    from .models import model_structure
+    from .opponents import STALL_STEPS, ExternalBots, OpponentSpec, resolve_opponent
+    from .reward import DEFAULT_REWARD_NAME, RewardStep, compute_reward, resolve_reward
+    from .wrapper import Wrapper, supervised_loss_terms
+else:
+    from checkpoint_io import atomic_output, read_checkpoint
+    from config import CONFIG, HERE, TRAIN, Config, validate_common_config
+    from models import model_structure
+    from opponents import STALL_STEPS, ExternalBots, OpponentSpec, resolve_opponent
+    from reward import DEFAULT_REWARD_NAME, RewardStep, compute_reward, resolve_reward
+    from wrapper import Wrapper, supervised_loss_terms
 
 if str(TRAIN) not in sys.path:
     sys.path.insert(0, str(TRAIN))
 
 from soccer_env import N_KICK, N_MOVE, OBS_DIM, SoccerEnv  # noqa: E402
-from opponents import STALL_STEPS, ExternalBots, OpponentSpec, resolve_opponent  # noqa: E402
-from wrapper import Wrapper  # noqa: E402
 
 CHECKPOINT_FORMAT_VERSION = 2
 
@@ -145,6 +156,8 @@ class SoccerVecEnv:
         opponents: list[str],
         opp_games: list[int],
         shaping: float,
+        *,
+        reward_fn: str | None = DEFAULT_REWARD_NAME,
     ):
         if num_games <= 0:
             raise ValueError("num_games 必须大于 0")
@@ -152,6 +165,7 @@ class SoccerVecEnv:
         self.num_envs = 2 * num_games
         self.reset_rng = np.random.default_rng(seed)
         self.shaping = shaping
+        self.reward_fn = resolve_reward(reward_fn) if reward_fn is not None else None
         self.steps_since_kick = np.zeros(num_games, dtype=np.int32)
         # 按配置把 num_games 局连续分段分给多个对手（各段局数之和已在外层校验等于 num_games）
         self.game_opponents = [name for name, count in zip(opponents, opp_games, strict=True) for _ in range(count)]
@@ -219,24 +233,27 @@ class SoccerVecEnv:
                 for g in np.where(done > 0)[0]:
                     if int(g) in self.external.specs:
                         self.external.restart(int(g))
-        obs = self.env.obs()[:, :2]
-        rewards = rew[:, :2, 0] + rew[:, :2, 1]
-        if self.shaping:
-            # kit 在有效踢球时重新计时，进球、僵局或终场都会重新摆球。
+        previous_obs = self.obs
+        self.obs = self.env.obs()[:, :2]
+        self.last_score = np.asarray(score, dtype=np.int32).copy()
+        if self.reward_fn is None:
+            # 比赛评测只读取官方终局比分。
+            rewards = np.zeros(self.num_envs, dtype=np.float32)
+        else:
+            terminal = done.astype(bool)
             self.steps_since_kick += 1
             self.steps_since_kick[rew[:, :, 2].any(axis=1)] = 0
-            repositioned = (rew[:, 0, 0] != 0) | (done != 0)
+            repositioned = (rew[:, 0, 0] != 0) | terminal
             if STALL_STEPS > 0:
                 repositioned |= self.steps_since_kick >= STALL_STEPS
             self.steps_since_kick[repositioned] = 0
-            closer = np.clip(self.obs[..., 26] - obs[..., 26], -0.1, 0.1)
-            closer[repositioned] = 0
-            rewards += self.shaping * closer
-        rewards = rewards.reshape(-1)
-        self.obs = obs
-        self.last_score = np.asarray(score, dtype=np.int32).copy()
+            transition = RewardStep(
+                obs=previous_obs, next_obs=self.obs, actions=action.reshape(self.num_games, 2, 2),
+                kit_rewards=rew, done=terminal, score=self.last_score, repositioned=repositioned,
+            )
+            rewards = compute_reward(self.reward_fn, transition, self.shaping).reshape(-1)
         dones = np.repeat(done, 2)
-        return obs.reshape(-1, OBS_DIM), rewards, dones, {"reward": rewards, "terminated": dones}
+        return self.obs.reshape(-1, OBS_DIM), rewards, dones, {"reward": rewards, "terminated": dones}
 
     def close(self) -> None:
         try:
@@ -297,7 +314,7 @@ def _evaluate_opponent(wrapper: Wrapper, cfg: Config, device: torch.device, oppo
 def evaluate_games(cfg: Config, opponent: str, choose_action) -> dict:
     """每局首次结束时保存终局比分，忽略已自动重开局的后续结果。"""
     n = cfg.eval_games
-    env = SoccerVecEnv(n, cfg.eval_seed, cfg.threads, [opponent], [n], shaping=0.0)
+    env = SoccerVecEnv(n, cfg.eval_seed, cfg.threads, [opponent], [n], shaping=0.0, reward_fn=None)
     try:
         games = np.arange(n)
         env.reset_episodes(cfg.eval_seed + games // 2, games % 2)
@@ -490,12 +507,15 @@ def remaining_iterations(total_timesteps: int, steps_per_iter: int, completed_it
     return completed_iteration + max(0, total_timesteps - global_step) // steps_per_iter
 
 
-def run(cfg: Config = CONFIG) -> None:
+def run(cfg: Config = CONFIG, *, wrapper_factory=None) -> None:
+    """可通过 wrapper_factory(actor_model, critic_model) 提供自定义包装器。"""
+    if wrapper_factory is None:
+        wrapper_factory = Wrapper
     with ExitStack() as resources:
-        _train(cfg, resources)
+        _train(cfg, resources, wrapper_factory)
 
 
-def _train(cfg: Config, resources: ExitStack) -> None:
+def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
     validate_common_config(cfg)
     device = torch.device("cuda" if cfg.cuda and torch.cuda.is_available() else "cpu")
     torch.set_num_threads(cfg.threads)
@@ -553,7 +573,7 @@ def _train(cfg: Config, resources: ExitStack) -> None:
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in asdict(cfg).items()])),
     )
 
-    wrapper = Wrapper(cfg.actor_model, cfg.critic_model).to(device)
+    wrapper = wrapper_factory(cfg.actor_model, cfg.critic_model).to(device)
     optimizer = optim.Adam(wrapper.parameters(), lr=cfg.learning_rate, eps=1e-5)
     avg_returns = deque(maxlen=20)
 
@@ -572,7 +592,8 @@ def _train(cfg: Config, resources: ExitStack) -> None:
         print(f"[resume] {resume_path}：从第 {start_iteration} 轮 / global_step={global_step} 继续", flush=True)
 
     raw_env = SoccerVecEnv(
-        cfg.num_games, env_seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping
+        cfg.num_games, env_seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping,
+        reward_fn=cfg.reward_fn,
     )
     resources.callback(raw_env.close)
     envs = RecordEpisodeStatistics(raw_env)
@@ -654,6 +675,7 @@ def _train(cfg: Config, resources: ExitStack) -> None:
         # Optimizing the wrapper and value network
         b_inds = np.arange(batch_size)
         clipfracs = []
+        supervised_totals = {}
         for epoch in range(cfg.update_epochs):
             epoch_kl = torch.zeros((), device=device)
             np.random.shuffle(b_inds)
@@ -695,6 +717,10 @@ def _train(cfg: Config, resources: ExitStack) -> None:
 
                 entropy_loss = entropy.mean()
                 loss = pg_loss - cfg.ent_coef * entropy_loss + v_loss * cfg.vf_coef
+                for name, term in supervised_loss_terms(out).items():
+                    term_sum = term.sum(dtype=torch.promote_types(term.dtype, torch.float32))
+                    loss = loss + term_sum / len(mb_inds)
+                    supervised_totals[name] = supervised_totals.get(name, 0.0) + term_sum.detach()
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -719,6 +745,8 @@ def _train(cfg: Config, resources: ExitStack) -> None:
         writer.add_scalar("losses/value_loss", v_loss.item(), global_step)
         writer.add_scalar("losses/wrapper_loss", pg_loss.item(), global_step)
         writer.add_scalar("losses/entropy", entropy_loss.item(), global_step)
+        for name, total in supervised_totals.items():
+            writer.add_scalar(f"losses/supervised/{name}", total.item() / ((epoch + 1) * batch_size), global_step)
         writer.add_scalar("losses/old_approx_kl", old_approx_kl.item(), global_step)
         writer.add_scalar("losses/approx_kl", approx_kl.item(), global_step)
         writer.add_scalar("losses/clipfrac", np.mean(clipfracs), global_step)

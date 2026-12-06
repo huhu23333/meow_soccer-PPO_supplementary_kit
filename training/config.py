@@ -18,6 +18,11 @@ from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
 
+if __package__:
+    from .reward import DEFAULT_REWARD_NAME, resolve_reward
+else:
+    from reward import DEFAULT_REWARD_NAME, resolve_reward
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -58,8 +63,10 @@ class Config:
     完整 35 个可用对手及文件映射见 training/opponents.py 开头。"""
     train_opp_games: list[int] = field(default_factory=lambda: [4, 5, 6])
     """每个训练对手分到多少局；各局数之和必须等于 num_games（演示：4 + 5 + 6 = 15）"""
+    reward_fn: str = field(default=DEFAULT_REWARD_NAME, kw_only=True)
+    """训练奖励函数在 reward.REWARD_FUNCTIONS 中的注册名。"""
     reward_shaping: float = 0.3
-    """球靠近自己时的塑形奖励系数（0 = 只用进球 / 推进 / 失球奖励）"""
+    """传入奖励函数的 shaping 参数。默认函数用它缩放接近球的距离奖励，0 可关闭该项。"""
 
     # ---------------- PPO 算法 ----------------
     total_timesteps: int = 10_000_000
@@ -166,12 +173,16 @@ class Config:
 
 
 def validate_common_config(cfg: Config) -> None:
-    from opponents import resolve_opponent
+    if __package__:
+        from .opponents import resolve_opponent
+    else:
+        from opponents import resolve_opponent
 
     for name in ("num_games", "num_steps", "num_minibatches", "update_epochs", "threads"):
         value = getattr(cfg, name)
         if not isinstance(value, Integral) or value <= 0:
             raise SystemExit(f"{name} 必须是正整数")
+    resolve_reward(cfg.reward_fn)
     if cfg.save_every_iters < 0 or cfg.eval_every_iters < 0:
         raise SystemExit("save_every_iters 和 eval_every_iters 必须非负")
     if not cfg.train_opponents or len(cfg.train_opponents) != len(cfg.train_opp_games):

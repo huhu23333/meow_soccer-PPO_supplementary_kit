@@ -22,6 +22,7 @@
     evaluate(obs_seq, action_seq, done_seq, state0) -> {"logprob","entropy","value"}，(T,G)
     value(obs_pair, done, state) -> (G,)
     deterministic_action(obs_pair, done, state) -> (action, 新 state)
+evaluate 可额外返回 supervised_losses，将各具名监督损失（标量或 (T,G)）与 PPO 按相同分段权重一起反传。
 其中 obs_pair 是 (G, 2, OBS_DIM)，action 是 (G, 2, 2)（move/kick），done 是 (G,)；
 状态列表长度由各模型 STATE_SIZES 和非零消息槽位决定；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
 
@@ -56,19 +57,26 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from checkpoint_io import atomic_output, read_checkpoint  # noqa: E402
-from config import CONFIG, Config, validate_common_config  # noqa: E402
-from models import MSG_DIM  # noqa: E402
-from ppo_soccer_ff import (  # noqa: E402
-    EVAL_TB_METRICS,
-    SoccerVecEnv,
-    evaluate_games,
-    remaining_iterations,
-    resolve_path,
-    seed_training,
-)
-from soccer_env import OBS_DIM  # noqa: E402
-from wrapper import TeamLSTMWrapper  # noqa: E402
+if __package__:
+    from . import ppo_soccer_ff as _ff
+    from .checkpoint_io import atomic_output, read_checkpoint
+    from .config import CONFIG, Config, validate_common_config
+    from .models import MSG_DIM
+    from .wrapper import TeamLSTMWrapper, supervised_loss_terms
+else:
+    import ppo_soccer_ff as _ff
+    from checkpoint_io import atomic_output, read_checkpoint
+    from config import CONFIG, Config, validate_common_config
+    from models import MSG_DIM
+    from wrapper import TeamLSTMWrapper, supervised_loss_terms
+
+OBS_DIM = _ff.OBS_DIM
+EVAL_TB_METRICS = _ff.EVAL_TB_METRICS
+SoccerVecEnv = _ff.SoccerVecEnv
+evaluate_games = _ff.evaluate_games
+remaining_iterations = _ff.remaining_iterations
+resolve_path = _ff.resolve_path
+seed_training = _ff.seed_training
 
 LSTM_CHECKPOINT_FORMAT = 3
 
@@ -205,12 +213,15 @@ def evaluate(wrapper: TeamLSTMWrapper, cfg: Config, device: torch.device) -> dic
     return {opponent: _evaluate_opponent(wrapper, cfg, device, opponent) for opponent in cfg.eval_opponents}
 
 
-def run(cfg: Config = CONFIG) -> None:
+def run(cfg: Config = CONFIG, *, wrapper_factory=None) -> None:
+    """用指定构造器创建队伍包装器，构造参数与 TeamLSTMWrapper 相同。"""
+    if wrapper_factory is None:
+        wrapper_factory = TeamLSTMWrapper
     with ExitStack() as resources:
-        _train(cfg, resources)
+        _train(cfg, resources, wrapper_factory)
 
 
-def _train(cfg: Config, resources: ExitStack) -> None:
+def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
     validate_config(cfg)
     device = torch.device("cuda" if cfg.cuda and torch.cuda.is_available() else "cpu")
     print(f"[device] {device}", flush=True)
@@ -271,7 +282,7 @@ def _train(cfg: Config, resources: ExitStack) -> None:
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in asdict(cfg).items()])),
     )
 
-    wrapper = TeamLSTMWrapper(
+    wrapper = wrapper_factory(
         cfg.player0_model,
         cfg.player1_model,
         share_network=cfg.share_teammate_network,
@@ -337,7 +348,8 @@ def _train(cfg: Config, resources: ExitStack) -> None:
         print(f"[resume] {resume_path}：从第 {start_iteration} 轮 / global_step={global_step} 继续", flush=True)
 
     env = SoccerVecEnv(
-        num_games, env_seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping
+        num_games, env_seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping,
+        reward_fn=cfg.reward_fn,
     )
     resources.callback(env.close)
     next_obs = env.obs
@@ -469,8 +481,13 @@ def _train(cfg: Config, resources: ExitStack) -> None:
                         v_error = torch.maximum(v_error, (clipped_value - target).square())
                     v_sum = 0.5 * (v_error * weight).sum()
                     ent_sum = (out["entropy"] * weight).sum()
-                    loss = (pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum) / mb_advantages.numel()
-                    loss.backward()
+                    loss_sum = pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum
+                    for name, term in supervised_loss_terms(out).items():
+                        term_sum = (term * weight).sum()
+                        loss_sum = loss_sum + term_sum
+                        metric = f"supervised/{name}"
+                        stats[metric] = stats.get(metric, 0) + term_sum.detach()
+                    (loss_sum / mb_advantages.numel()).backward()
 
                     with torch.no_grad():
                         stats["policy_loss"] += pg_sum

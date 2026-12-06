@@ -37,7 +37,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from config import KIT, ROOT
+if __package__:
+    from .config import KIT, ROOT
+else:
+    from config import KIT, ROOT
 
 EP8_DIR = ROOT / "ep8_bots"
 EP13_DIR = ROOT / "ep13_bots"

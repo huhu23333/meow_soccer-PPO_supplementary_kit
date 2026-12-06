@@ -18,6 +18,7 @@
     ├── config.py            # 唯一参数入口；按“共用 / 仅前馈 PPO / 仅 TBPTT”分区
     ├── models.py            # 前馈与手写单步循环模型（按名字注册）
     ├── wrapper.py           # Wrapper（前馈）与 TeamLSTMWrapper（双队友整体 + 消息）
+    ├── reward.py            # 每步训练奖励的输入、默认公式及自定义函数注册表
     ├── opponents.py         # 35 个对手名的解析、外部 bot 进程驱动、协议实现
     ├── checkpoint_io.py     # 检查点与导出文件的原子写入
     ├── ppo_soccer_ff.py     # 普通 PPO：每名球员独立前馈策略（无 BPTT）
@@ -86,7 +87,7 @@ python kit/play.py player.cpp --preflight
 
 `training/config.py` 用注释分成三块：
 
-- **共用参数**：实验/seed、`num_games`、`threads`、对手列表与每对手局数、`reward_shaping`、
+- **共用参数**：实验/seed、`num_games`、`threads`、对手列表与每对手局数、`reward_fn`、`reward_shaping`、
   `total_timesteps`、PPO 超参（`learning_rate`、`num_steps`、`gamma`、`gae_lambda`、
   `num_minibatches`、`update_epochs`、`clip_coef` 等）、评测、日志、检查点；
 - **仅普通 PPO（`ppo_soccer_ff.py`）**：`actor_model`、`critic_model`（任意内置模型名）；
@@ -109,6 +110,33 @@ python kit/play.py player.cpp --preflight
 评测对 `eval_opponents` 里每个对手各打 `eval_games` 局。外部 bot 进程由 Python 侧按
 `kit/RULES.md` 的选手协议驱动，物理仍由 `soccer_env` 计算。
 
+## 自定义训练奖励
+
+在 `training/reward.py` 中实现 `fn(step: RewardStep, shaping: float) -> np.ndarray`，把函数登记到 `REWARD_FUNCTIONS`，再将 `Config.reward_fn` 设为对应名称。默认名称为 `"default"`，奖励由进球或失球、球向对方球门的推进量、球员接近球的距离变化组成。最后一项乘以 `reward_shaping`，重新摆球时为零。
+
+每一步，函数收到以下 NumPy 数组。`G` 是并行局数，输入按只读数据使用。
+
+| `RewardStep` 字段 | 形状 | 含义 |
+|---|---|---|
+| `obs`、`next_obs` | `(G, 2, 48)` | A 队两名球员执行动作前后的官方特征。终局时 `next_obs` 已是新一局的开球观测 |
+| `actions` | `(G, 2, 2)` | A 队两名球员本步选择的移动、踢球离散索引 |
+| `kit_rewards` | `(G, 4, 3)` | 四名球员的官方分量，依次为进球或失球、球的推进量、有效踢球标记。前两名为 A 队 |
+| `done`、`repositioned` | `(G,)` | 布尔标记，前者表示终局，后者表示进球、僵局或换局导致重新摆球 |
+| `score` | `(G, 2)` | `done` 为真的行给出刚结束那一局的 A、B 队比分 |
+
+例如，以下函数分别计算两名球员的进球和有效踢球奖励。将它添加到 `training/reward.py` 的注册表定义之后，再把配置里的 `reward_fn` 设为 `"goals_and_kicks"`。
+
+~~~python
+def goals_and_kicks(step: RewardStep, shaping: float) -> np.ndarray:
+    players = step.kit_rewards[:, :2]
+    return players[..., 0] + shaping * players[..., 2]
+
+
+REWARD_FUNCTIONS["goals_and_kicks"] = goals_and_kicks
+~~~
+
+返回值形状为 `(G, 2)`，每名球员一个有限数值。前馈 PPO 用各自的奖励计算优势，双队友 PPO 用同一局两人的平均奖励计算队伍优势。胜平负和进失球评测直接读取官方终局比分。也可以在启动脚本中导入 `training.reward.REWARD_FUNCTIONS` 后注册函数。检查点保存奖励名称，续训时需要注册对应实现。
+
 ## 模型与包装器
 
 - **统一模型接口**（`models.py`）：
@@ -124,9 +152,11 @@ python kit/play.py player.cpp --preflight
   `player0_msg_dim` / `player1_msg_dim` 决定；Critic 输出 `out_dim=1, msg_dim=0`。
   - 无状态模型放进 TBPTT：`STATE_SIZES = []`，状态列表不占槽位，只看当前输入；
   - 有状态模型放进普通 PPO：普通 PPO 每次传空状态列表，模型从固定零状态开始；
-  - Critic/普通 PPO 不需要消息：msg 为空张量，不会被使用。
+  - 内置 Critic 和普通 PPO 的 Actor 默认使用 `msg_dim=0`，返回空的 `msg` 张量。
+- **内置 `msg` 输出**仅用于需要跨时间步反向传播（BPTT）的队友消息，使后续时间步的损失能沿消息传回发送方。
+  若要单独训练不依赖 BPTT 的消息，可在 Actor 的普通输出头 `out` 中追加消息维度，在自定义 wrapper 中拆分动作 logits 和消息输出，并将消息接入对应的训练目标。
 - `player0_msg_dim` 表示 0 号球员发给 1 号 Actor 和 1 号 Critic 的消息维度；`player1_msg_dim` 表示
-  1 号球员发给 0 号 Actor 和 0 号 Critic 的消息维度。维度为 0 表示该方向不通信。
+  1 号球员发给 0 号 Actor 和 0 号 Critic 的消息维度。维度为 0 时关闭该方向的内置消息通道。
   两个方向可以不同，非零时输入维度分别为 `48 + player1_msg_dim` 与 `48 + player0_msg_dim`。
 - 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 按各模型 `STATE_SIZES` 和
   非零消息槽位构造状态列表，统一处理清零、按局索引、burn-in 重放和 BPTT。
@@ -136,6 +166,37 @@ python kit/play.py player.cpp --preflight
   `critic0/1_model` + `share_teammate_critic`。value 取两个队友 Critic 输出的平均。
 - `share_*` 为 `True` 时要求两个对应模型名相同，并且两个消息维度相同；
   不同名或消息维度不同会直接拒绝运行，需要把对应 share 设为 `False`。
+
+### 给 wrapper 增加监督损失
+
+在包装器子类中实现 `supervised_losses(self, obs, action, actor_out, value)`，返回 `{名称: 损失张量}`。钩子复用 PPO 更新时的前向计算，`actor_out` 包含完整的普通输出头。可以在同一个字典中返回多项，并在每项上乘以需要的系数。默认返回空字典。
+
+| 钩子输入或返回值 | 前馈 `Wrapper` | 双队友 `TeamLSTMWrapper` |
+|---|---|---|
+| `obs`、`action` | `(B, 48)`、`(B, 2)` | `(B, 2, 48)`、`(B, 2, 2)` |
+| `actor_out`、`value` | `(B, D)`、`(B,)` | `(B, 2, D)`、`(B,)` |
+| 每项损失 | 每名球员一个值，形状 `(B,)` | 每局一个值，形状 `(B,)`。两名球员各有误差时，在钩子中按队友维度归约 |
+
+`D` 是 Actor 输出宽度。循环重放时 `B` 是当前分段的并行局数，无跨步依赖时会把时间和局数展平。每项使用与策略同设备的浮点张量，逐样本保留梯度。稀疏标签可用逐样本掩码；整步省略某个名称时，该步对这一项的贡献为零。标量会广播给每个样本，适合与样本无关的正则项。随样本变化的误差应保留样本维度，让训练器能在重叠分段中按覆盖次数加权。
+
+例如，下面的前馈 wrapper 用第 59 个输出监督预测球员与球的归一化距离，前 58 个输出仍负责比赛动作。从仓库根目录运行这个 Python 示例即可使用自定义包装器。
+
+~~~python
+from training.ppo_soccer_ff import CONFIG, Wrapper, run
+
+
+class DistanceWrapper(Wrapper):
+    ACTOR_OUT_DIM = Wrapper.ACTOR_OUT_DIM + 1
+
+    def supervised_losses(self, obs, action, actor_out, value):
+        error = actor_out[:, -1] - obs[:, 26]
+        return {"ball_distance": 0.1 * error.square()}
+
+
+run(CONFIG, wrapper_factory=DistanceWrapper)
+~~~
+
+双队友训练同样接受 `run(cfg, wrapper_factory=MyTeamWrapper)`。可以在子类中扩展 `TeamLSTMWrapper.ACTION_DIM`，并用 `actor_out[..., -1]` 取两人的预测。若自行实现整个 `evaluate`，可通过可选的 `supervised_losses` 字段返回具名损失，其逐样本形状与 `logprob` 一致，分别为 `(B,)` 和 `(T, G)`。训练器把各项加入 PPO 目标一起反传，在 TensorBoard 的 `losses/supervised/<名称>` 记录实际参与优化的均值。采样、burn-in 和比赛推理只执行各自的前向计算。
 
 ## TBPTT
 
@@ -163,6 +224,7 @@ python kit/play.py player.cpp --preflight
 
 ## 检查点与续训
 
+- 使用 `wrapper_factory` 添加了可训练参数时，续训传入相同的包装器构造器。
 - 普通 PPO：`training/checkpoints/<exp_name>_iterNNNNNNN.pt`；
 - TBPTT：`training/checkpoints/<exp_name>_lstm_iterNNNNNNN.pt`；
 - 两个训练器格式不同：把 TBPTT 的 `resume_from` 指向普通 PPO 检查点会明确报错；
@@ -178,6 +240,7 @@ python kit/play.py player.cpp --preflight
 
 - 前馈 Wrapper：`mlp` / `mlp_shallow` / `linear`（只导出 actor，跳过 critic）；
 - TeamLSTMWrapper：`lstm` / `lstm_small`（共享或分开网络均可；跳过 critic）；
+- 内置导出器使用 58 维动作头。自定义 wrapper 扩展了 Actor 输出宽度时，提交需要对应的 C++ 转换；
 - 其它模型组合（例如普通 PPO 选 LSTM actor、TBPTT 选 MLP actor）目前没有自动导出，
   需要自行实现转换；训练本身是支持的；
 - 权重先量化为 `i8` / `f16` / `f32`，再按 **20 bit/UTF-8 字符**编码；
