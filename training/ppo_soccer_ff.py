@@ -17,7 +17,7 @@
 - 每 eval_every_iters 轮（iter）在当前轮更新结束后评测一次：对 eval_opponents 里每个对手各打 eval_games 局，
   把进球 / 失球 / 胜平负等写入 TensorBoard；同一指标的不同对手曲线叠在一张图上（评测不消耗训练 RNG）。
 - 所有路径都相对本文件解析，可从任意工作目录直接运行：
-      python training/ppo_soccer.py
+      python training/ppo_soccer_ff.py
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 
-# 让 “python training/ppo_soccer.py” 和 “python -m training.ppo_soccer” 都能找到同目录的 config.py
+# 让 “python training/ppo_soccer_ff.py” 和 “python -m training.ppo_soccer_ff” 都能找到同目录的 config.py
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))

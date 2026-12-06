@@ -5,9 +5,11 @@
     "mlp_shallow"   # 一层 tanh MLP：in -> 128 -> out
     "linear"        # 单层线性：in -> out
 
-循环模型（ppo_atari_lstm.py 用，config 的 player0_model / player1_model）：
-    "lstm"          # 单层 LSTM(128) -> 动作 / 价值 / 消息头
-    "lstm_small"    # 单层 LSTM(64) -> 动作 / 价值 / 消息头
+循环模型（ppo_soccer_tbptt.py 用，config 的 player0_model / player1_model）：
+    "lstm"          # 手写单步 LSTM 单元(128) -> 动作 / 价值 / 消息头
+    "lstm_small"    # 手写单步 LSTM 单元(64) -> 动作 / 价值 / 消息头
+注意：循环模型内部不使用 torch 内置 LSTM/GRU/RNN；只含线性层等单步结构，
+h/c 状态由包装器在时间步之间显式传递。
 
 隐藏层宽度直接写死在各模型类里（不再作为 config 参数）；模型统一构造为
 cls(in_dim, out_dim, out_std=...)：输入头按 in_dim、输出头按 out_dim 自动建立。
@@ -88,7 +90,10 @@ def model_structure(model: nn.Module):
     return sorted((k, tuple(v.shape)) for k, v in model.state_dict().items())
 
 
-# ================= 循环模型（ppo_atari_lstm.py 的队友网络） =================
+# ================= 循环模型（ppo_soccer_tbptt.py 的队友网络） =================
+# 不使用 torch 内置的 LSTM/GRU/RNN（它们把时间步状态藏在模块内部）。
+# 这里只实现“单步”的线性门控单元，h/c 由包装器显式传入/传出，
+# 时间步之间的状态传递全部在 TeamLSTMWrapper 里完成。
 # 队友之间传递的消息维度；所有循环模型共用同一个消息维度，方便互换/共享网络。
 MSG_DIM = 8
 
@@ -103,35 +108,61 @@ def register_recurrent_model(name: str):
     return deco
 
 
-class _LSTMPolicy(nn.Module):
-    """单个队友的循环策略：LSTM 隐状态 -> 动作 logit / 价值 / 消息向量。
+class _LSTMCell(nn.Module):
+    """单步 LSTM 门控，全部由线性层组成，不保存任何时间步状态。"""
 
-    forward(x, (h, c)) 返回 (action_logits, value, message, (new_h, new_c))。
-    消息由隐状态确定性产生（tanh 到 MSG_DIM 维），供下一时刻的队友使用。
+    def __init__(self, input_size: int, hidden_size: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.linear_ih = nn.Linear(input_size, 4 * hidden_size)
+        self.linear_hh = nn.Linear(hidden_size, 4 * hidden_size)
+        nn.init.orthogonal_(self.linear_ih.weight)
+        nn.init.orthogonal_(self.linear_hh.weight)
+        nn.init.zeros_(self.linear_ih.bias)
+        nn.init.zeros_(self.linear_hh.bias)
+        # 遗忘门偏置初始化为 1，训练初期更容易保留历史
+        with torch.no_grad():
+            self.linear_ih.bias[hidden_size : 2 * hidden_size].fill_(1.0)
+            self.linear_hh.bias[hidden_size : 2 * hidden_size].fill_(1.0)
+
+    def forward(self, x, h, c):
+        gates = self.linear_ih(x) + self.linear_hh(h)
+        i, f, g, o = gates.chunk(4, dim=-1)
+        i = torch.sigmoid(i)
+        f = torch.sigmoid(f)
+        g = torch.tanh(g)
+        o = torch.sigmoid(o)
+        c = f * c + i * g
+        h = o * torch.tanh(c)
+        return h, c
+
+
+class _LSTMPolicy(nn.Module):
+    """单个队友的单步循环策略：当前步特征 + 显式 h/c -> 动作 / 价值 / 消息 + 新 h/c。
+
+    模块内部不保存任何跨时间步状态；forward(x, (h, c)) 返回
+    (action_logits, value, message, (new_h, new_c))，
+    h/c 的传递由 TeamLSTMWrapper 在时间步之间完成。
     """
 
     HIDDEN = 128
 
     def __init__(self, in_dim: int, action_dim: int):
         super().__init__()
-        self.lstm = nn.LSTM(in_dim, self.HIDDEN)
+        self.cell = _LSTMCell(in_dim, self.HIDDEN)
         self.actor = layer_init(nn.Linear(self.HIDDEN, action_dim), std=0.01)
         self.critic = layer_init(nn.Linear(self.HIDDEN, 1), std=1.0)
         self.message = layer_init(nn.Linear(self.HIDDEN, MSG_DIM), std=0.01)
 
-    def initial_state(self, batch: int, device=None):
-        h = torch.zeros(1, batch, self.HIDDEN, device=device)
-        c = torch.zeros(1, batch, self.HIDDEN, device=device)
-        return h, c
-
     def forward(self, x, state):
-        out, (h, c) = self.lstm(x.unsqueeze(0), state)  # out: (1, B, HIDDEN)
-        feat = out.squeeze(0)
+        h, c = state
+        h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
+        feat = h
         return (
             self.actor(feat),
             self.critic(feat).flatten(),
             torch.tanh(self.message(feat)),
-            (out, c),
+            (h.unsqueeze(0), c.unsqueeze(0)),
         )
 
 

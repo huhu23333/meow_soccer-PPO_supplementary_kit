@@ -111,7 +111,7 @@ class Wrapper(nn.Module):
 
 
 class TeamLSTMWrapper(nn.Module):
-    """两名队友作为一个整体训练的 LSTM 策略包装器（供 ppo_atari_lstm.py 使用）。
+    """两名队友作为一个整体训练的 LSTM 策略包装器（供 ppo_soccer_tbptt.py 使用）。
 
     这不是两个独立球员各训一套：两名队友的输入、循环状态、动作和互相传递的消息
     放在同一条序列里，BPTT 会穿过「队友消息 -> 另一名队友的后续决策」这条信息流。
@@ -130,6 +130,9 @@ class TeamLSTMWrapper(nn.Module):
             按同一套前向重放整段序列（BPTT），返回 {"logprob","entropy","value"}，形状 (T,G)
         value(obs_pair, done, state) -> (G,) 价值
         deterministic_action(obs_pair, done, state) -> (action, 新 state)，评测用 argmax
+
+    循环单元是手写单步门控（只有线性层，不含内置 LSTM/RNN）；h/c 状态全部显式传入传出，
+    时间步之间的状态传递、消息传递和 episode 重置都由本包装器完成。
 
     模型配置：player0_model / player1_model 决定两名队友的网络名；
     share_network=True 时要求两个名字相同，此时两名队友共用一个网络实例（共享权重、各自一份 LSTM 状态）；
@@ -170,11 +173,24 @@ class TeamLSTMWrapper(nn.Module):
     def initial_state(self, num_games: int, device=None):
         net0 = self.models[self._player_indices[0]]
         net1 = self.models[self._player_indices[1]]
-        h0, c0 = net0.initial_state(num_games, device)
-        h1, c1 = net1.initial_state(num_games, device)
+        h0 = torch.zeros(1, num_games, net0.HIDDEN, device=device)
+        c0 = torch.zeros(1, num_games, net0.HIDDEN, device=device)
+        h1 = torch.zeros(1, num_games, net1.HIDDEN, device=device)
+        c1 = torch.zeros(1, num_games, net1.HIDDEN, device=device)
         m0 = torch.zeros(num_games, MSG_DIM, device=device)
         m1 = torch.zeros(num_games, MSG_DIM, device=device)
         return (h0, c0, m0, h1, c1, m1)
+
+    def zero_state(self, state):
+        """返回形状相同的全零 state（TBPTT 非首段冷启动用）。"""
+        return tuple(torch.zeros_like(t) for t in state)
+
+    def advance_state(self, obs_seq, done_seq, state):
+        """无梯度地重放一段观测，返回推进后的 state（TBPTT burn-in / 状态重建用）。"""
+        with torch.no_grad():
+            for t in range(obs_seq.shape[0]):
+                state = self._forward(obs_seq[t], done_seq[t], state)["state"]
+        return state
 
     def select_state(self, state, indices):
         """按局下标选出子 batch 的 state（BPTT 按局分 minibatch 用）。"""

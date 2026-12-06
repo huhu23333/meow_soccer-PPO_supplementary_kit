@@ -2,7 +2,8 @@
 
 本文件由 cleanrl 的 ppo_atari_lstm.py 模版改写而来，适配 soccer 2v2：
 - 每局同时控制 A 队两名球员，两人共享同一个队伍奖励；
-- 两名队友各自的 LSTM 状态 + 互相传递的消息放进同一条序列，更新时对整段序列重放（BPTT），
+- 两名队友各自的循环状态 + 互相传递的消息放进同一条序列，默认对整段序列重放（BPTT）；
+  config.use_tbptt=True 时按 sequence_length 分段反传、用 burn_in 预热状态（截断 TBPTT）；
   因此梯度会穿过「0 号发出的消息 -> 1 号后续决策」和「1 号 -> 0 号」这两条信息流，
   而不是把两个球员当成两个互不相关的独立样本；
 - 两个队友的网络可以共用（config 里 player0_model == player1_model），
@@ -20,6 +21,7 @@
 
 实现说明：
 - BPTT 的 minibatch 按「局」划分，要求 num_games 能被 num_minibatches 整除；
+- 截断 TBPTT 的 sequence_length / burn_in 在 config 的「仅 TBPTT」分区里配置；
 - 每轮迭代的 global_step 按 2 * num_games 累加（与 config 里 total_timesteps 的口径一致）；
 - 续训只恢复模型 / 优化器 / 轮数，不恢复环境、LSTM 状态和消息（环境重新开局，状态清零）；
 - 目前消息只在训练/评测进程内部传递，还没有导出成 C++ player 之间的协议消息。
@@ -46,7 +48,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from config import CONFIG, Config  # noqa: E402
 from opponents import resolve_opponent  # noqa: E402
-from ppo_soccer import EVAL_TB_METRICS, SoccerVecEnv, resolve_path  # noqa: E402
+from ppo_soccer_ff import EVAL_TB_METRICS, SoccerVecEnv, resolve_path  # noqa: E402
 from soccer_env import OBS_DIM  # noqa: E402
 from wrapper import TeamLSTMWrapper  # noqa: E402
 
@@ -68,6 +70,13 @@ def validate_config(cfg: Config) -> None:
         raise SystemExit("BPTT 按局分 minibatch，num_games 必须能被 num_minibatches 整除")
     if cfg.num_steps <= 0:
         raise SystemExit("num_steps 必须大于 0")
+    if cfg.use_tbptt:
+        if not (1 <= cfg.sequence_length <= cfg.num_steps):
+            raise SystemExit(
+                f"use_tbptt=True 时要求 1 <= sequence_length <= num_steps，当前 {cfg.sequence_length} / {cfg.num_steps}"
+            )
+        if not (0 <= cfg.burn_in <= cfg.num_steps):
+            raise SystemExit(f"use_tbptt=True 时要求 0 <= burn_in <= num_steps，当前 {cfg.burn_in}")
     for name in list(cfg.train_opponents) + list(cfg.eval_opponents):
         resolve_opponent(name)
 
@@ -112,7 +121,7 @@ def load_checkpoint(path: Path) -> dict:
     if checkpoint.get("format_version") != LSTM_CHECKPOINT_FORMAT:
         raise SystemExit(
             f"检查点格式不匹配（{checkpoint.get('format_version')} != {LSTM_CHECKPOINT_FORMAT}）："
-            "ppo_atari_lstm.py 只读自己保存的  *_lstm_iter*.pt；ppo_soccer.py 的检查点请用另一个训练器。"
+            "ppo_soccer_tbptt.py 只读自己保存的  *_lstm_iter*.pt；ppo_soccer_ff.py 的检查点请用另一个训练器。"
         )
     return checkpoint
 
@@ -337,54 +346,107 @@ def run(cfg: Config = CONFIG) -> None:
         flat_inds = np.arange(num_steps * num_games).reshape(num_steps, num_games)
         game_inds = np.arange(num_games)
 
-        clipfracs = []
+        # use_tbptt=False：整段 num_steps 一次反传；
+        # use_tbptt=True：按 sequence_length 分段反传，段间 state detach，段前用 burn_in 步重建状态。
+        seq_chunk = cfg.sequence_length if cfg.use_tbptt else num_steps
+        stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "steps": 0}
         for epoch in range(cfg.update_epochs):
             np.random.shuffle(game_inds)
+            stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "steps": 0}
             for start in range(0, num_games, games_per_minibatch):
                 mb_games = game_inds[start : start + games_per_minibatch]
-                mb_flat = torch.as_tensor(flat_inds[:, mb_games].reshape(-1), dtype=torch.long, device=device)
-                mb_state = wrapper.select_state(initial_state, mb_games)
-                out = wrapper.evaluate(
-                    obs_buf[:, mb_games], action_buf[:, mb_games], done_buf[:, mb_games], mb_state
+                mb_flat_all = torch.as_tensor(
+                    flat_inds[:, mb_games].reshape(-1), dtype=torch.long, device=device
                 )
-                newlogprob = out["logprob"].reshape(-1)
-                entropy = out["entropy"].reshape(-1)
-                newvalue = out["value"].reshape(-1)
-
-                logratio = newlogprob - b_logprobs[mb_flat]
-                ratio = logratio.exp()
-                with torch.no_grad():
-                    old_approx_kl = (-logratio).mean()
-                    approx_kl = ((ratio - 1) - logratio).mean()
-                    clipfracs.append(((ratio - 1.0).abs() > cfg.clip_coef).float().mean().item())
-
-                mb_advantages = b_advantages[mb_flat]
-                if cfg.norm_adv:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
-
-                pg_loss1 = -mb_advantages * ratio
-                pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - cfg.clip_coef, 1 + cfg.clip_coef)
-                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
-
-                if cfg.clip_vloss:
-                    v_loss_unclipped = (newvalue - b_returns[mb_flat]) ** 2
-                    v_clipped = b_values[mb_flat] + torch.clamp(
-                        newvalue - b_values[mb_flat], -cfg.clip_coef, cfg.clip_coef
-                    )
-                    v_loss = 0.5 * torch.max(v_loss_unclipped, (v_clipped - b_returns[mb_flat]) ** 2).mean()
-                else:
-                    v_loss = 0.5 * ((newvalue - b_returns[mb_flat]) ** 2).mean()
-
-                entropy_loss = entropy.mean()
-                loss = pg_loss - cfg.ent_coef * entropy_loss + v_loss * cfg.vf_coef
-
+                # 在整个 minibatch 上计算 advantage 归一化统计量，各段共用
+                mb_adv_mean = b_advantages[mb_flat_all].mean()
+                mb_adv_std = b_advantages[mb_flat_all].std() + 1e-8
+                mb_state0 = wrapper.select_state(initial_state, mb_games)
                 optimizer.zero_grad()
-                loss.backward()
+
+                for chunk_start in range(0, num_steps, seq_chunk):
+                    chunk_end = min(chunk_start + seq_chunk, num_steps)
+                    chunk_n = chunk_end - chunk_start
+                    if chunk_start == 0:
+                        chunk_state = mb_state0
+                    else:
+                        # burn_in >= 段起点 -> 从 rollout 起点精确重放；否则从 s-burn_in 的零状态重放 burn_in 步
+                        begin = max(0, chunk_start - cfg.burn_in)
+                        chunk_state = mb_state0 if begin == 0 else wrapper.zero_state(mb_state0)
+                        if chunk_start > begin:
+                            chunk_state = wrapper.advance_state(
+                                obs_buf[begin:chunk_start, mb_games],
+                                done_buf[begin:chunk_start, mb_games],
+                                chunk_state,
+                            )
+
+                    chunk_flat = torch.as_tensor(
+                        flat_inds[chunk_start:chunk_end, mb_games].reshape(-1),
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    out = wrapper.evaluate(
+                        obs_buf[chunk_start:chunk_end, mb_games],
+                        action_buf[chunk_start:chunk_end, mb_games],
+                        done_buf[chunk_start:chunk_end, mb_games],
+                        chunk_state,
+                    )
+                    newlogprob = out["logprob"].reshape(-1)
+                    entropy = out["entropy"].reshape(-1)
+                    newvalue = out["value"].reshape(-1)
+
+                    logratio = newlogprob - b_logprobs[chunk_flat]
+                    ratio = logratio.exp()
+                    with torch.no_grad():
+                        old_approx_kl = (-logratio).mean()
+                        approx_kl = ((ratio - 1) - logratio).mean()
+                        clipfrac = ((ratio - 1.0).abs() > cfg.clip_coef).float().mean().item()
+
+                    mb_advantages = b_advantages[chunk_flat]
+                    if cfg.norm_adv:
+                        mb_advantages = (mb_advantages - mb_adv_mean) / mb_adv_std
+                    pg_loss1 = -mb_advantages * ratio
+                    pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - cfg.clip_coef, 1 + cfg.clip_coef)
+                    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                    if cfg.clip_vloss:
+                        v_loss_unclipped = (newvalue - b_returns[chunk_flat]) ** 2
+                        v_clipped = b_values[chunk_flat] + torch.clamp(
+                            newvalue - b_values[chunk_flat], -cfg.clip_coef, cfg.clip_coef
+                        )
+                        v_loss = 0.5 * torch.max(
+                            v_loss_unclipped, (v_clipped - b_returns[chunk_flat]) ** 2
+                        ).mean()
+                    else:
+                        v_loss = 0.5 * ((newvalue - b_returns[chunk_flat]) ** 2).mean()
+
+                    entropy_loss = entropy.mean()
+                    loss = pg_loss - cfg.ent_coef * entropy_loss + v_loss * cfg.vf_coef
+                    # 各段按步数占比缩放；段间 state detach，梯度只在段内反传
+                    (loss * (chunk_n / num_steps)).backward()
+
+                    stats["pg"] += pg_loss.item() * chunk_n
+                    stats["v"] += v_loss.item() * chunk_n
+                    stats["ent"] += entropy_loss.item() * chunk_n
+                    stats["kl"] += approx_kl.item() * chunk_n
+                    stats["oldkl"] += old_approx_kl.item() * chunk_n
+                    stats["clip"] += clipfrac * chunk_n
+                    stats["steps"] += chunk_n
+
                 nn.utils.clip_grad_norm_(wrapper.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
-            if cfg.target_kl is not None and approx_kl > cfg.target_kl:
+            mean_kl = stats["kl"] / max(stats["steps"], 1)
+            if cfg.target_kl is not None and mean_kl > cfg.target_kl:
                 break
+
+        n_stats = max(stats["steps"], 1)
+        mean_pg_loss = stats["pg"] / n_stats
+        mean_v_loss = stats["v"] / n_stats
+        mean_entropy = stats["ent"] / n_stats
+        mean_old_kl = stats["oldkl"] / n_stats
+        mean_kl_all = stats["kl"] / n_stats
+        mean_clipfrac = stats["clip"] / n_stats
 
         y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
         var_y = np.var(y_true)
@@ -396,12 +458,12 @@ def run(cfg: Config = CONFIG) -> None:
             {"global_step": global_step, "total_timesteps": cfg.total_timesteps},
             global_step,
         )
-        writer.add_scalar("losses/value_loss", v_loss.item(), global_step)
-        writer.add_scalar("losses/policy_loss", pg_loss.item(), global_step)
-        writer.add_scalar("losses/entropy", entropy_loss.item(), global_step)
-        writer.add_scalar("losses/old_approx_kl", old_approx_kl.item(), global_step)
-        writer.add_scalar("losses/approx_kl", approx_kl.item(), global_step)
-        writer.add_scalar("losses/clipfrac", np.mean(clipfracs), global_step)
+        writer.add_scalar("losses/value_loss", mean_v_loss, global_step)
+        writer.add_scalar("losses/policy_loss", mean_pg_loss, global_step)
+        writer.add_scalar("losses/entropy", mean_entropy, global_step)
+        writer.add_scalar("losses/old_approx_kl", mean_old_kl, global_step)
+        writer.add_scalar("losses/approx_kl", mean_kl_all, global_step)
+        writer.add_scalar("losses/clipfrac", mean_clipfrac, global_step)
         writer.add_scalar("losses/explained_variance", explained_var, global_step)
         sps = int((global_step - sps_start_step) / (time.time() - start_time))
         print("SPS:", sps, flush=True)

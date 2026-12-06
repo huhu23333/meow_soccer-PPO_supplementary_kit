@@ -1,6 +1,14 @@
 """训练用全部参数（唯一参数来源）。
 
-ppo_soccer.py 不接收任何命令行参数，只读取本文件里的 CONFIG。
+两个训练脚本共用本文件，都不接收命令行参数：
+  - training/ppo_soccer_ff.py     普通 PPO：每名球员独立前馈策略（无 BPTT）
+  - training/ppo_soccer_tbptt.py  双队友整体训练 + 消息通信 + 可选截断 TBPTT
+
+参数按下面三块分区，改参数时先看分区标题：
+  一、共用参数（两个脚本都会读）
+  二、仅普通 PPO（ppo_soccer_ff.py）使用
+  三、仅 TBPTT（ppo_soccer_tbptt.py）使用
+
 路径解析也集中在这里：从本文件所在目录向上查找包含 kit/train/soccer_env.py 的目录，
 因此无论从哪个工作目录运行，都能直接跑。
 """
@@ -27,13 +35,17 @@ TRAIN = KIT / "train"
 
 @dataclass
 class Config:
+    # =========================================================================
+    # 一、共用参数（ppo_soccer_ff.py 与 ppo_soccer_tbptt.py 都会使用）
+    # =========================================================================
+
     # ---------------- 实验 ----------------
     exp_name: str = "ppo_soccer"
     seed: int = 1
     torch_deterministic: bool = True
     cuda: bool = True
 
-    # ---------------- 环境 ----------------
+    # ---------------- 环境与对手 ----------------
     num_games: int = 140
     """并行局数；每局只控制 A 队 2 人，所以 PPO 的 num_envs = 2 * num_games（35 对手 × 4 局）"""
     threads: int = 4
@@ -56,27 +68,11 @@ class Config:
     reward_shaping: float = 0.3
     """球靠近自己时的塑形奖励系数（0 = 只用进球 / 推进 / 失球奖励）"""
 
-    # ---------------- 网络 ----------------
-    actor_model: str = "mlp"
-    """Actor 使用的模型名（见 training/models.py 开头的受支持模型列表）"""
-    critic_model: str = "mlp"
-    """Critic 使用的模型名（同上）；隐藏层宽度写死在 training/models.py 的模型类里"""
-
-    # ---------------- LSTM / 队友通信（ppo_atari_lstm.py） ----------------
-    player0_model: str = "lstm"
-    """ppo_atari_lstm.py 里 0 号队友使用的循环模型名（见 training/models.py 的循环模型列表）"""
-    player1_model: str = "lstm"
-    """1 号队友的循环模型名"""
-    share_teammate_network: bool = True
-    """True 时必须 player0_model == player1_model，两名队友共用同一个网络实例（共享权重）；
-    True 但两个模型名不同会直接拒绝运行；
-    False 时分别建两个网络（同名也建两套独立权重）"""
-
-    # ---------------- PPO ----------------
+    # ---------------- PPO 算法 ----------------
     total_timesteps: int = 3_000_000_000
     learning_rate: float = 2.5e-4
     num_steps: int = 128
-    """每次 rollout 每个环境的步数"""
+    """每次 rollout 的步数；TBPTT 版本中它也是单条轨迹的最大长度"""
     anneal_lr: bool = True
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -126,7 +122,41 @@ class Config:
     """每多少轮保存一次 .pt（0 = 只在训练结束时保存）"""
     resume_from: str = "/media/huhu233/Data2/AI2/meow-ai-arena/manual_supervised/soccer/training/checkpoints/ppo_soccer_iter0003400.pt"
     """从哪个 .pt 恢复训练（模型 / 优化器 / 轮数）；空串 = 从头训练。
+    普通 PPO 与 TBPTT 的检查点格式不同，两个脚本不要共用同一个 resume_from 文件。
     续训不恢复随机数状态，config 未修改时结果与不中断训练统计一致。相对路径按本文件所在目录解析。"""
+
+    # =========================================================================
+    # 二、仅普通 PPO（training/ppo_soccer_ff.py）使用
+    # =========================================================================
+    actor_model: str = "mlp"
+    """Actor 使用的模型名（见 training/models.py 开头的前馈模型列表）"""
+    critic_model: str = "mlp"
+    """Critic 使用的模型名（同上）；隐藏层宽度写死在 training/models.py 的模型类里"""
+
+    # =========================================================================
+    # 三、仅 TBPTT（training/ppo_soccer_tbptt.py）使用
+    # =========================================================================
+
+    # ---------------- 两名队友的网络 ----------------
+    player0_model: str = "lstm"
+    """0 号队友使用的循环模型名（见 training/models.py 的循环模型列表）"""
+    player1_model: str = "lstm"
+    """1 号队友的循环模型名"""
+    share_teammate_network: bool = True
+    """True 时必须 player0_model == player1_model，两名队友共用同一个网络实例（共享权重）；
+    True 但两个模型名不同会直接拒绝运行；
+    False 时分别建两个网络（同名也建两套独立权重）"""
+
+    # ---------------- 截断 TBPTT ----------------
+    use_tbptt: bool = False
+    """是否启用截断 TBPTT。False -> 整个 num_steps 一次反传；
+    True -> 按 sequence_length 分段反传，每段之前用 burn_in 步（无梯度）重建循环状态。"""
+    sequence_length: int = 32
+    """TBPTT 每段参与反传的步数（use_tbptt=True 时生效；要求 1 <= sequence_length <= num_steps）"""
+    burn_in: int = 8
+    """TBPTT 每段之前用于重建状态的无梯度步数（use_tbptt=True 时生效）。
+    段起点 s 的状态这样得到：burn_in >= s 时从 rollout 起点用保存的初始状态精确重放；
+    否则从 s-burn_in 处的零状态重放 burn_in 步（近似，0 表示非首段直接冷启动）。"""
 
 
 CONFIG = Config()
