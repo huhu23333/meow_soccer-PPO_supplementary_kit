@@ -87,7 +87,7 @@ python kit/play.py player.cpp --preflight
 - **仅普通 PPO（`ppo_soccer_ff.py`）**：`actor_model`、`critic_model`（任意内置模型名）；
 - **仅 TBPTT（`ppo_soccer_tbptt.py`）**：`player0_model`、`player1_model`、
   `share_teammate_network`，`critic0_model`、`critic1_model`、`share_teammate_critic`（任意内置模型名），
-  以及 `use_tbptt`、`sequence_length`、`burn_in`。
+  以及 `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`。
 
 ## 对手
 
@@ -135,8 +135,12 @@ python kit/play.py player.cpp --preflight
   状态数量等于这些长度之和，不设上限；`done=1` 时自动清零该局状态；
 - 训练时消息由 Actor 模型输出确定性产生（8 维隐向量），下一步喂给队友；
 - `use_tbptt=False`：整个 `num_steps` 一次反传；
-- `use_tbptt=True`：按 `sequence_length` 分段反传，段间 state detach，
+- `use_tbptt=True`：按 `sequence_length` 长度、`chunk_stride` 步长分段反传，段间 state detach，
   每段前用 `burn_in` 步无梯度重建状态（`burn_in=0` 时非首段冷启动）；
+  `chunk_stride` 默认等于 `sequence_length`；小于该值时相邻段重叠，重叠步按覆盖次数分摊 loss 权重；
+  要求 `1 <= chunk_stride <= sequence_length`；
+- `initial_steps`：前若干步每一步都作为段起点，不按 `chunk_stride` 跨步，用于加强初始状态附近的分段覆盖；
+  要求 `0 <= initial_steps <= num_steps`，默认 0；
 - BPTT minibatch 按“局”划分，要求 `num_games % num_minibatches == 0`；
 - 导出到 C++ 时，单进程协议只有 1 字节 `MSG`，生成器会把 8 维消息近似成 8 个符号位。
 

@@ -146,6 +146,14 @@ class Config:
     True -> 按 sequence_length 分段反传，每段之前用 burn_in 步（无梯度）重建循环状态。"""
     sequence_length: int = 32
     """TBPTT 每段参与反传的步数（use_tbptt=True 时生效；要求 1 <= sequence_length <= num_steps）"""
+    chunk_stride: int = 8
+    """TBPTT 分块步长：相邻两段起点的间隔（use_tbptt=True 时生效）。
+    默认等于 sequence_length；要求 1 <= chunk_stride <= sequence_length。
+    小于 sequence_length 时相邻段重叠，重叠步按覆盖次数分摊 loss 权重。"""
+    initial_steps: int = 48
+    """开头按步长 1 启动分块的步数（use_tbptt=True 时生效）。
+    前 initial_steps 步每一步都作为一个段起点，不按 chunk_stride 跨步；
+    用于加强初始状态附近的分段覆盖；要求 0 <= initial_steps <= num_steps。"""
     burn_in: int = 16
     """TBPTT 每段之前用于重建状态的无梯度步数（use_tbptt=True 时生效）。
     段起点 s 的状态这样得到：burn_in >= s 时从 rollout 起点用保存的初始状态精确重放；

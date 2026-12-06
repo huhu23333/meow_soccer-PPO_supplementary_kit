@@ -126,7 +126,7 @@ class TeamLSTMWrapper(nn.Module):
         模型用 STATE_SIZES 声明自己要跨步传递的张量宽度；空列表表示无状态，不占槽位。
         状态数量等于各模型 STATE_SIZES 长度之和再加两个消息槽位，不设上限。
         本包装器不区分每个张量的语义（h、c 或其他名称都由模型自己决定）。
-        initial_state(G, device) -> 与上述长度一致的零张量列表
+        initial_state(G, device) -> 与该列表长度一致的零张量列表
         act(obs_pair, done, state)：
             obs_pair (G, 2, OBS_DIM)，done (G,) 标记该局是否刚结束（先清零该局状态），
             返回 {"action": (G,2,2) int64, "logprob": (G,), "entropy": (G,),

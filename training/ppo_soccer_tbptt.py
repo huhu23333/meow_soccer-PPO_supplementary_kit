@@ -3,7 +3,8 @@
 本文件由 cleanrl 的 ppo_atari_lstm.py 模版改写而来，适配 soccer 2v2：
 - 每局同时控制 A 队两名球员，两人共享同一个队伍奖励；
 - 两名队友各自的循环状态 + 互相传递的消息放进同一条序列，默认对整段序列重放（BPTT）；
-  config.use_tbptt=True 时按 sequence_length 分段反传、用 burn_in 预热状态（截断 TBPTT）；
+  config.use_tbptt=True 时按 sequence_length 长度、chunk_stride 步长分段反传，用 burn_in 预热状态；
+  initial_steps 控制开头多少步逐起步分块（截断 TBPTT）；
   因此梯度会穿过「0 号发出的消息 -> 1 号后续决策」和「1 号 -> 0 号」这两条信息流；
   训练器按两名队友的整体联合策略处理；
 - 两个队友的 Actor 可以共用（config 里 player0_model == player1_model），也可以分别指定；
@@ -25,7 +26,9 @@
 
 实现说明：
 - BPTT 的 minibatch 按「局」划分，要求 num_games 能被 num_minibatches 整除；
-- 截断 TBPTT 的 sequence_length / burn_in 在 config 的「仅 TBPTT」分区里配置；
+- 截断 TBPTT 的 sequence_length / chunk_stride / initial_steps / burn_in 在 config 的「仅 TBPTT」分区里配置；
+  chunk_stride 小于 sequence_length 时相邻段重叠，重叠步按覆盖次数分摊 loss 权重；
+  initial_steps 指定的开头步数按步长 1 启动分块；
 - 每轮迭代的 global_step 按 2 * num_games 累加（与 config 里 total_timesteps 的口径一致）；
 - 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的状态和消息（环境重新开局，状态清零）；
 - 目前消息只在训练/评测进程内部传递，还没有导出成 C++ player 之间的协议消息。
@@ -84,6 +87,15 @@ def validate_config(cfg: Config) -> None:
         if not (1 <= cfg.sequence_length <= cfg.num_steps):
             raise SystemExit(
                 f"use_tbptt=True 时要求 1 <= sequence_length <= num_steps，当前 {cfg.sequence_length} / {cfg.num_steps}"
+            )
+        if not (1 <= cfg.chunk_stride <= cfg.sequence_length):
+            raise SystemExit(
+                "use_tbptt=True 时要求 1 <= chunk_stride <= sequence_length，"
+                f"当前 chunk_stride={cfg.chunk_stride} / sequence_length={cfg.sequence_length}"
+            )
+        if not (0 <= cfg.initial_steps <= cfg.num_steps):
+            raise SystemExit(
+                f"use_tbptt=True 时要求 0 <= initial_steps <= num_steps，当前 {cfg.initial_steps} / {cfg.num_steps}"
             )
         if not (0 <= cfg.burn_in <= cfg.num_steps):
             raise SystemExit(f"use_tbptt=True 时要求 0 <= burn_in <= num_steps，当前 {cfg.burn_in}")
@@ -370,12 +382,27 @@ def run(cfg: Config = CONFIG) -> None:
         game_inds = np.arange(num_games)
 
         # use_tbptt=False：整段 num_steps 一次反传；
-        # use_tbptt=True：按 sequence_length 分段反传，段间 state detach，段前用 burn_in 步重建状态。
-        seq_chunk = cfg.sequence_length if cfg.use_tbptt else num_steps
-        stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "steps": 0}
+        # use_tbptt=True：按 sequence_length 长度、chunk_stride 步长分段反传；
+        # 段间 state detach，段前用 burn_in 步重建状态；重叠步按覆盖次数分摊 loss 权重。
+        if cfg.use_tbptt:
+            seq_chunk = cfg.sequence_length
+            stride = cfg.chunk_stride
+        else:
+            seq_chunk = num_steps
+            stride = num_steps
+        chunk_starts = list(range(0, num_steps, stride))
+        if cfg.use_tbptt and cfg.initial_steps > 0:
+            # 开头 initial_steps 步按步长 1 启动分块，不按 chunk_stride 跨步
+            chunk_starts = sorted(set(chunk_starts) | set(range(0, cfg.initial_steps)))
+        coverage = torch.zeros(num_steps, device=device)
+        for chunk_start in chunk_starts:
+            coverage[chunk_start : min(chunk_start + seq_chunk, num_steps)] += 1.0
+        step_weights = 1.0 / coverage
+
+        stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "w": 0.0}
         for epoch in range(cfg.update_epochs):
             np.random.shuffle(game_inds)
-            stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "steps": 0}
+            stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "w": 0.0}
             for start in range(0, num_games, games_per_minibatch):
                 mb_games = game_inds[start : start + games_per_minibatch]
                 mb_flat_all = torch.as_tensor(
@@ -387,9 +414,10 @@ def run(cfg: Config = CONFIG) -> None:
                 mb_state0 = wrapper.select_state(initial_state, mb_games)
                 optimizer.zero_grad()
 
-                for chunk_start in range(0, num_steps, seq_chunk):
+                for chunk_start in chunk_starts:
                     chunk_end = min(chunk_start + seq_chunk, num_steps)
-                    chunk_n = chunk_end - chunk_start
+                    chunk_w = step_weights[chunk_start:chunk_end]
+                    wsum = chunk_w.sum()
                     if chunk_start == 0:
                         chunk_state = mb_state0
                     else:
@@ -421,49 +449,57 @@ def run(cfg: Config = CONFIG) -> None:
                     logratio = newlogprob - b_logprobs[chunk_flat]
                     ratio = logratio.exp()
                     with torch.no_grad():
-                        old_approx_kl = (-logratio).mean()
-                        approx_kl = ((ratio - 1) - logratio).mean()
-                        clipfrac = ((ratio - 1.0).abs() > cfg.clip_coef).float().mean().item()
+                        old_approx_kl = ((-logratio) * chunk_w).sum() / wsum
+                        approx_kl = (((ratio - 1) - logratio) * chunk_w).sum() / wsum
+                        clipfrac = (
+                            (((ratio - 1.0).abs() > cfg.clip_coef).float() * chunk_w).sum() / wsum
+                        ).item()
 
                     mb_advantages = b_advantages[chunk_flat]
                     if cfg.norm_adv:
                         mb_advantages = (mb_advantages - mb_adv_mean) / mb_adv_std
                     pg_loss1 = -mb_advantages * ratio
                     pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - cfg.clip_coef, 1 + cfg.clip_coef)
-                    pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+                    pg_terms = torch.max(pg_loss1, pg_loss2)
+                    pg_sum = (pg_terms * chunk_w).sum()
 
                     if cfg.clip_vloss:
-                        v_loss_unclipped = (newvalue - b_returns[chunk_flat]) ** 2
-                        v_clipped = b_values[chunk_flat] + torch.clamp(
-                            newvalue - b_values[chunk_flat], -cfg.clip_coef, cfg.clip_coef
+                        v_terms = 0.5 * torch.max(
+                            (newvalue - b_returns[chunk_flat]) ** 2,
+                            (
+                                b_values[chunk_flat]
+                                + torch.clamp(
+                                    newvalue - b_values[chunk_flat],
+                                    -cfg.clip_coef,
+                                    cfg.clip_coef,
+                                )
+                                - b_returns[chunk_flat]
+                            )
+                            ** 2,
                         )
-                        v_loss = 0.5 * torch.max(
-                            v_loss_unclipped, (v_clipped - b_returns[chunk_flat]) ** 2
-                        ).mean()
                     else:
-                        v_loss = 0.5 * ((newvalue - b_returns[chunk_flat]) ** 2).mean()
+                        v_terms = 0.5 * (newvalue - b_returns[chunk_flat]) ** 2
+                    v_sum = (v_terms * chunk_w).sum()
+                    ent_sum = (entropy * chunk_w).sum()
+                    loss = (pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum) / num_steps
 
-                    entropy_loss = entropy.mean()
-                    loss = pg_loss - cfg.ent_coef * entropy_loss + v_loss * cfg.vf_coef
-                    # 各段按步数占比缩放；段间 state detach，梯度只在段内反传
-                    (loss * (chunk_n / num_steps)).backward()
-
-                    stats["pg"] += pg_loss.item() * chunk_n
-                    stats["v"] += v_loss.item() * chunk_n
-                    stats["ent"] += entropy_loss.item() * chunk_n
-                    stats["kl"] += approx_kl.item() * chunk_n
-                    stats["oldkl"] += old_approx_kl.item() * chunk_n
-                    stats["clip"] += clipfrac * chunk_n
-                    stats["steps"] += chunk_n
+                    loss.backward()
+                    stats["pg"] += pg_sum.item()
+                    stats["v"] += v_sum.item()
+                    stats["ent"] += ent_sum.item()
+                    stats["kl"] += approx_kl.item() * wsum.item()
+                    stats["oldkl"] += old_approx_kl.item() * wsum.item()
+                    stats["clip"] += clipfrac * wsum.item()
+                    stats["w"] += wsum.item()
 
                 nn.utils.clip_grad_norm_(wrapper.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
-            mean_kl = stats["kl"] / max(stats["steps"], 1)
+            mean_kl = stats["kl"] / max(stats["w"], 1e-8)
             if cfg.target_kl is not None and mean_kl > cfg.target_kl:
                 break
 
-        n_stats = max(stats["steps"], 1)
+        n_stats = max(stats["w"], 1e-8)
         mean_pg_loss = stats["pg"] / n_stats
         mean_v_loss = stats["v"] / n_stats
         mean_entropy = stats["ent"] / n_stats

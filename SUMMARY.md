@@ -16,7 +16,7 @@
 | 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
 | Critic 独立配置 | `training/config.py` + `training/wrapper.py` | BPTT 的 Critic 从 Actor 中拆出，`critic0_model/critic1_model` 分别配置，`share_teammate_critic` 控制是否共用；value 取两个 Critic 平均 |
 | 包装器抽象 | `training/wrapper.py` | `Wrapper`（前馈）与 `TeamLSTMWrapper`（双队友 + 消息）；约定前处理/后处理/reset 和固定输出键 |
-| 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`burn_in` 可配置；段间 state detach，段前无梯度预热 |
+| 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in` 可配置；段间 state detach，段前无梯度预热；重叠段按覆盖次数分摊 loss 权重；开头若干步可逐起步分块 |
 | 35 个对手的统一配组 | `training/opponents.py` | `builtin_*`（4，内置）、`ep8_*`（16，`ep8_bots/`）、`ep13_*`（15，`ep13_bots/`）；自动解析、外部 bot 进程协议驱动 |
 | 多对手训练/评测 | `training/config.py` | `train_opponents/train_opp_games` 按局分配；`eval_opponents` 每个对手各打 `eval_games` 局，TB 里同一指标按对手叠线 |
 | 检查点与续训 | `training/*.py` | 保存模型/优化器/轮数/global_step；普通 PPO 与 TBPTT 检查点分开命名、互不混用 |
@@ -36,7 +36,7 @@
 | 队友消息的语义/形式 | `training/wrapper.py` | 当前是 8 维确定性隐向量；可改为离散消息、接入 env msg 通道等，但要保持 `state`/接口契约 |
 | 对手列表与解析 | `training/opponents.py` | 增删对手名/程序路径；外部 bot 仍按 `kit/RULES.md` 协议执行，不修改 kit |
 | 奖励塑形/评测指标 | `training/ppo_soccer_ff.py` / `training/ppo_soccer_tbptt.py` | 环境奖励塑形系数在 config；指标列表 `EVAL_TB_METRICS` 和评测统计可扩展 |
-| TBPTT 分段策略 | `training/config.py` | `use_tbptt`、`sequence_length`、`burn_in`；改 `num_steps` 会同时影响 rollout 长度和 BPTT 上限 |
+| TBPTT 分段策略 | `training/config.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；改 `num_steps` 会同时影响 rollout 长度和 BPTT 上限 |
 | 自定义包装器导出 | `training/export_player.py` | 内置模型/包装器已适配；自定义包装器需自行实现转换，20 bit/字符的编码/解码代码可复用 |
 
 ## 三、使用边界/注意事项
