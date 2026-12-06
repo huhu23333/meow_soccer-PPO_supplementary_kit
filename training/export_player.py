@@ -23,7 +23,7 @@
       其它组合（普通 PPO 选 LSTM、BPTT 选 MLP actor 等）训练支持，但需要自行实现导出。
 
 注意：torch 里保存的 state_dict 名称、模型结构必须与训练时一致；检查点必须来自
-training/ 下两个内置训练脚本保存的格式，否则会明确报错而不是猜。
+training/ 下两个内置训练脚本保存的格式，遇到其他格式会给出明确的检查点格式错误。
 """
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ def _ff_tensors(config: dict, state: dict) -> tuple[dict, list]:
         if k.startswith("pi.") and k.endswith(".weight")
     )
     if not idxs:
-        _fail("检查点里找不到 pi.* 权重：可能不是内置 Wrapper 保存的检查点；自定义包装器需自行实现转换。")
+        _fail("检查点缺少内置 Wrapper 的 pi.* 权重；自定义包装器需自行实现转换。")
     tensors = {}
     layers = []
     for i, li in enumerate(idxs, start=1):
@@ -138,7 +138,7 @@ def _ff_tensors(config: dict, state: dict) -> tuple[dict, list]:
         tensors[f"l{i - 1}.b"] = b_np
         layers.append((int(w_np.shape[1]), int(w_np.shape[0])))
     if layers[0][0] != OBS_DIM or layers[-1][1] != ACTION_DIM:
-        _fail(f"前馈网络输入/输出不是 {OBS_DIM}/{ACTION_DIM}：{layers}")
+        _fail(f"前馈网络输入/输出必须为 {OBS_DIM}/{ACTION_DIM}，当前为 {layers}")
     return tensors, layers
 
 

@@ -90,12 +90,12 @@ class Config:
     """演示用评测对手：只评测三个训练对手中的 builtin_baseline。
     每个评测对手各打 eval_games 局；完整 35 个可选名单见 training/opponents.py 开头。"""
     eval_seed: int = 1001
-    """评测使用的固定种子（每次评测相同，便于横向对比）"""
+    """评测使用的固定种子（每次评测使用同一个种子）"""
 
     # ---------------- 日志 ----------------
     track: bool = False
     """是否用 Weights & Biases 记录"""
-    wandb_project_name: str = "cleanRL"
+    wandb_project_name: str = "soccer"
     wandb_entity: str | None = None
     tensorboard_dir: str = "runs"
     """TensorBoard 输出目录（相对本文件所在目录）"""
@@ -114,7 +114,7 @@ class Config:
     # 二、仅普通 PPO（training/ppo_soccer_ff.py）使用
     # =========================================================================
     actor_model: str = "mlp"
-    """Actor 使用的模型名（任意内置模型；普通 PPO 传 state=None，循环模型会退化为固定零状态）"""
+    """Actor 使用的模型名（任意内置模型；普通 PPO 传空状态列表，循环模型从固定零状态开始）"""
     critic_model: str = "mlp"
     """Critic 使用的模型名（任意内置模型；msg_dim=0，不接收消息）"""
 
@@ -124,7 +124,7 @@ class Config:
 
     # ---------------- 两名队友的 Actor / Critic 网络 ----------------
     player0_model: str = "lstm"
-    """0 号队友的 Actor 模型名（任意内置模型；MLP 对应无状态槽位 None）"""
+    """0 号队友的 Actor 模型名（任意内置模型；MLP 的 STATE_SIZES 为空列表）"""
     player1_model: str = "lstm"
     """1 号队友的 Actor 模型名"""
     share_teammate_network: bool = True

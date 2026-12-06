@@ -110,16 +110,17 @@ python kit/play.py player.cpp --preflight
   build_model(name, in_dim, out_dim, out_std=1.0, msg_dim=0)
   model(x, state=None) -> (out, msg, new_state)
   ```
-  `out` 是动作 logit 或价值；`msg` 在 `msg_dim=0` 时为空张量；`new_state` 在无状态模型上为 None。
-- 内置模型：`mlp`、`mlp_shallow`、`linear`（无状态）；`lstm`、`lstm_small`（有状态，手写单步 LSTM，
-  不用 torch 内置 RNN）。隐藏层宽度写死在模型类里。
+  `out` 是动作 logit 或价值；`msg` 在 `msg_dim=0` 时为空张量；`state` 和 `new_state` 都是张量列表，
+  列表元素形状为 `(B, 宽度)`，外部按列表处理，不区分每个张量的语义。
+- 内置模型：`mlp`、`mlp_shallow`、`linear`（`STATE_SIZES = []`）；`lstm`、`lstm_small`
+  （`STATE_SIZES = [128, 128]` 或 `[64, 64]`，手写单步 LSTM，不用 torch 内置 RNN）。
 - **Actor/Critic、两种模式、各模型名都通用**：Actor 只是 `out_dim=58, msg_dim=8`，Critic 只是
   `out_dim=1, msg_dim=0`；任意模型名都可以填到任意角色上。
-  - 无状态模型放进 TBPTT：state 为 None，Critic/Actor 退化为只看当前输入；
-  - 有状态模型放进普通 PPO：每次调用传 state=None，等价于固定零状态（不跨步记忆）；
+  - 无状态模型放进 TBPTT：`STATE_SIZES = []`，状态列表不占槽位，只看当前输入；
+  - 有状态模型放进普通 PPO：普通 PPO 每次传空状态列表，模型从固定零状态开始；
   - Critic/普通 PPO 不需要消息：msg 为空张量，不会被使用。
-- 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 统一管理 Actor/Critic 状态和消息，
-  无状态模型对应状态槽位为 None。
+- 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 按各模型 `STATE_SIZES` 和两个消息槽位
+  构造状态列表，统一处理清零、按局索引、burn-in 重放和 BPTT。
 - Actor 和 Critic 的配置：`player0/1_model` + `share_teammate_network`；
   `critic0/1_model` + `share_teammate_critic`。value 取两个队友 Critic 输出的平均。
 - `share_*` 为 `True` 时要求两个对应模型名相同（共享网络实例）；
@@ -129,9 +130,9 @@ python kit/play.py player.cpp --preflight
 
 `ppo_soccer_tbptt.py` 的固定接口和消息流在 `TeamLSTMWrapper` 的 docstring 中说明。关键点：
 
-- `state = (h0, c0, msg0, h1, c1, msg1, ch0, cc0, ch1, cc1)`；
-  前 6 项是两名队友的 Actor 状态/消息，后 4 项是各自的 Critic 状态；
-  无状态模型（MLP/linear）对应的 h/c 槽位是 `None`；`done=1` 时自动清零该局状态；
+- `state` 是张量列表，元素形状为 `(G, 宽度)`：
+  依次拼接 Actor0、Actor1、Critic0、Critic1 的 `STATE_SIZES`，最后是两个消息槽位；
+  状态数量等于这些长度之和，不设上限；`done=1` 时自动清零该局状态；
 - 训练时消息由 Actor 模型输出确定性产生（8 维隐向量），下一步喂给队友；
 - `use_tbptt=False`：整个 `num_steps` 一次反传；
 - `use_tbptt=True`：按 `sequence_length` 分段反传，段间 state detach，
@@ -145,7 +146,7 @@ python kit/play.py player.cpp --preflight
 - TBPTT：`training/checkpoints/<exp_name>_lstm_iterNNNNNNN.pt`；
 - 两个训练器格式不同：把 TBPTT 的 `resume_from` 指向普通 PPO 检查点会明确报错；
 - 续训恢复模型/优化器/轮数/global_step；不恢复环境、随机数状态；TBPTT 续训时
-  Actor/Critic 状态和消息从零开始（环境重新开局），属于统计上继续而不是逐位继续；
+  Actor/Critic 状态和消息从零开始（环境重新开局），属于统计上继续，逐位结果会与不中断训练不同；
 - TBPTT 新版检查点使用统一模型接口（format 3），**旧版 TBPTT 检查点不再兼容**，
   需要重新训练；普通 PPO 与 TBPTT 检查点也互不通用；
 - `training/runs`、`training/checkpoints`、`__pycache__`、`build` 已在 `.gitignore` 中。
@@ -162,7 +163,7 @@ python kit/play.py player.cpp --preflight
 - 自动检查提交上限（262,144 字符 / 1 MiB UTF-8），超限会报错并建议 `--enc i8/f16`；
 - 生成源码内联 `nnfeat.hpp`，包含协议主循环和动作解码，可直接提交。
 
-**只适配上述内置模型/包装器**；自定义模型、自定义包装器，或改过
+**只适配这些内置模型/包装器**；自定义模型、自定义包装器，或改过
 preprocess/postprocess/消息语义的包装器，需要自行实现转换（权重编码/解码代码可复用）。
 更详细的可自定义点见 [SUMMARY.md](SUMMARY.md)。
 

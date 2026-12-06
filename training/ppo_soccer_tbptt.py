@@ -4,24 +4,24 @@
 - 每局同时控制 A 队两名球员，两人共享同一个队伍奖励；
 - 两名队友各自的循环状态 + 互相传递的消息放进同一条序列，默认对整段序列重放（BPTT）；
   config.use_tbptt=True 时按 sequence_length 分段反传、用 burn_in 预热状态（截断 TBPTT）；
-  因此梯度会穿过「0 号发出的消息 -> 1 号后续决策」和「1 号 -> 0 号」这两条信息流，
-  而不是把两个球员当成两个互不相关的独立样本；
+  因此梯度会穿过「0 号发出的消息 -> 1 号后续决策」和「1 号 -> 0 号」这两条信息流；
+  训练器按两名队友的整体联合策略处理；
 - 两个队友的 Actor 可以共用（config 里 player0_model == player1_model），也可以分别指定；
   Critic 已从 Actor 中拆出来：critic0_model / critic1_model 分别配置，
   share_teammate_critic 控制两个队友是否共用一个 Critic；value 取两名队友 Critic 的平均；
 - 模型走统一接口（training/models.py）：任意内置模型都可以当 Actor/Critic；
-  MLP/linear 是 state=None 的无状态网络，LSTM 的 h/c 由包装器显式传递，
-  状态/消息不配对时对应槽位为 None 或空消息；
+  每个模型用 STATE_SIZES 列表声明跨步状态张量的宽度，MLP/linear 的列表为空，
+  LSTM 按需要填写；包装器按列表构造、清零、索引和重放状态，不区分每个张量的语义；
 - 通信消息的实现在 training/wrapper.py 的 TeamLSTMWrapper 里，交给用户自行扩展。
 
 与训练器约定好的固定 BPTT 接口（改动消息语义时保持不变即可）：
-    state = (h0, c0, msg0, h1, c1, msg1, ch0, cc0, ch1, cc1)
+    state = [状态张量, ...]  # 按各模型 STATE_SIZES 拼接，元素形状 (G, 宽度)
     act(obs_pair, done, state) -> {"action","logprob","entropy","value","state"}
     evaluate(obs_seq, action_seq, done_seq, state0) -> {"logprob","entropy","value"}，(T,G)
     value(obs_pair, done, state) -> (G,)
     deterministic_action(obs_pair, done, state) -> (action, 新 state)
 其中 obs_pair 是 (G, 2, OBS_DIM)，action 是 (G, 2, 2)（move/kick），done 是 (G,)；
-无状态 Actor/Critic 的 h/c 槽位是 None；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
+状态列表长度由各模型 STATE_SIZES 和两个消息槽位决定；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
 
 实现说明：
 - BPTT 的 minibatch 按「局」划分，要求 num_games 能被 num_minibatches 整除；
@@ -311,7 +311,7 @@ def run(cfg: Config = CONFIG) -> None:
             optimizer.param_groups[0]["lr"] = frac * cfg.learning_rate
 
         # BPTT 的初始状态：上一轮 rollout 结束时的 state（rollout 在 no_grad 下跑，这里无需 detach 图）
-        initial_state = tuple(None if t is None else t.detach().clone() for t in next_state)
+        initial_state = tuple(t.detach().clone() for t in next_state)
 
         for step in range(num_steps):
             global_step += num_players

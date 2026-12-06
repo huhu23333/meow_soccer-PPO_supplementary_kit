@@ -1,7 +1,7 @@
 # 项目简短说明：在官方 kit 之上增加了什么
 
-本仓库不是官方 kit 的替代品，而是把官方 `kit/` 当作环境/规则/协议层，在 `training/` 里增加了一套
-可配置的强化学习训练与导出流程。**`kit/` 未被修改**；训练、评测、导出都复用它。
+官方 `kit/` 提供环境、规则和协议层；本仓库在 `training/` 里增加了一套可配置的强化学习训练与导出流程。
+**`kit/` 未被修改**；训练、评测、导出都复用它。
 
 更完整的使用说明见 [README.md](README.md)。
 
@@ -11,8 +11,8 @@
 |---|---|---|
 | 配置化训练入口 | `training/config.py` | 全部参数集中在一个 dataclass，训练脚本不接收命令行参数；配置按“共用 / 仅前馈 PPO / 仅 TBPTT”分区 |
 | 普通 PPO 训练 | `training/ppo_soccer_ff.py` | 每名球员独立策略（默认前馈；任意内置模型都可选，循环模型在该模式下退化为固定零状态）；支持多对手、TensorBoard、周期评测、检查点/续训 |
-| 双队友整体训练 | `training/ppo_soccer_tbptt.py` | 两名队友的 Actor/Critic 循环状态和互传消息放在同一条序列里做 BPTT，而不是当成两个独立球员 |
-| 统一模型接口 | `training/models.py` | 所有模型统一为 `build_model(name, in_dim, out_dim, out_std, msg_dim)` + `forward(x, state=None) -> (out, msg, new_state)`；MLP 忽略/返回空 state、空消息，循环模型显式传 h/c |
+| 双队友整体训练 | `training/ppo_soccer_tbptt.py` | 两名队友的 Actor/Critic 循环状态和互传消息放在同一条序列里做 BPTT，训练器按一个整体处理 |
+| 统一模型接口 | `training/models.py` | 所有模型统一为 `build_model(name, in_dim, out_dim, out_std, msg_dim)` + `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 列表声明跨步状态张量宽度，无状态模型为空列表，循环模型按需要填写任意数量 |
 | 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
 | Critic 独立配置 | `training/config.py` + `training/wrapper.py` | BPTT 的 Critic 从 Actor 中拆出，`critic0_model/critic1_model` 分别配置，`share_teammate_critic` 控制是否共用；value 取两个 Critic 平均 |
 | 包装器抽象 | `training/wrapper.py` | `Wrapper`（前馈）与 `TeamLSTMWrapper`（双队友 + 消息）；约定前处理/后处理/reset 和固定输出键 |
@@ -30,7 +30,7 @@
 | 想改什么 | 改哪里 | 说明 |
 |---|---|---|
 | 训练超参/局数/对手/评测/日志/检查点 | `training/config.py` | 唯一参数入口；注意共用参数与两个脚本专属参数的分区 |
-| 模型结构 | `training/models.py` | 在 `MODEL_CLASSES` 注册新模型；统一实现 `forward(x, state=None) -> (out, msg, new_state)`；无状态模型 `STATEFUL=False` 并可忽略 state；`msg_dim=0` 返回空消息 |
+| 模型结构 | `training/models.py` | 在 `MODEL_CLASSES` 注册新模型；统一实现 `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 声明跨步状态宽度（空列表表示无状态），`msg_dim=0` 返回空消息 |
 | BPTT 的 Actor/Critic 选择 | `training/config.py` | `player0/1_model` + `share_teammate_network`；`critic0/1_model` + `share_teammate_critic`；所有内置模型名可任填 Actor/Critic；share 为 True 时要求同名 |
 | 前处理/后处理/reset | `training/wrapper.py` | `preprocess`、`postprocess`、`reset` 可改；训练器只依赖 `act/evaluate/value/deterministic_action` 的固定输出键 |
 | 队友消息的语义/形式 | `training/wrapper.py` | 当前是 8 维确定性隐向量；可改为离散消息、接入 env msg 通道等，但要保持 `state`/接口契约 |
@@ -61,7 +61,7 @@
 
 ~~~bash
 python kit/build.py --init                     # 官方 kit 初始化
-# 编辑 training/config.py：resume_from=""、num_games 与 train_opp_games 对齐
+# 编辑 training/config.py：resume_from=""、num_games 等于 train_opp_games 之和
 python training/ppo_soccer_ff.py               # 或 ppo_soccer_tbptt.py
 python training/export_player.py \
   --checkpoint training/checkpoints/<xxx>.pt --out player.cpp --enc f16

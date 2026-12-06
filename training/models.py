@@ -3,22 +3,27 @@
 所有模型使用同一套构造/前向接口，Actor、Critic、普通 PPO 和 TBPTT 都可以选任意内置模型：
 
     build_model(name, in_dim, out_dim, *, out_std=1.0, msg_dim=0)
-    forward(x, state=None) -> (out, msg, new_state)
+    model(x, state=None) -> (out, msg, new_state)
 
     - out:       (B, out_dim)，动作 logit 或价值（由 out_dim 决定）
-    - msg:       (B, msg_dim)，msg_dim=0 时是空张量 (B, 0)（普通 PPO / Critic 用空值代替）
-    - new_state: None（无状态模型）或 (h, c)（循环模型；MLP 收到 state 也不使用，返回 None）
+    - msg:       (B, msg_dim)，msg_dim=0 时是空张量 (B, 0)
+    - state:     跨步状态列表，列表元素都是 (B, 宽度) 张量；外部不关心每个张量的语义
+    - new_state: 下一时刻的跨步状态列表
+
+每个模型用类属性 STATE_SIZES: list[int] 声明自己要跨步传递的张量宽度：
+    STATE_SIZES = []        # 无状态模型（MLP / linear）
+    STATE_SIZES = [128, 128]  # 例如 LSTM 的 h/c；数量与宽度由模型自己决定
+外部包装器按 STATE_SIZES 分配零状态、按局索引、在 episode 结束时清零，
+不区分 h、c 或其他状态名称。状态数量不设上限，与 STATE_SIZES 的长度一致即可。
 
 内置模型：
     "mlp"           # 两层 tanh MLP（无状态）
     "mlp_shallow"   # 一层 tanh MLP（无状态）
     "linear"        # 单层线性（无状态）
-    "lstm"          # 手写单步 LSTM(128)（有状态）
-    "lstm_small"    # 手写单步 LSTM(64)（有状态）
+    "lstm"          # 手写单步 LSTM，STATE_SIZES=[128, 128]
+    "lstm_small"    # 手写单步 LSTM，STATE_SIZES=[64, 64]
 
-循环模型内部不使用 torch 内置 LSTM/GRU/RNN；只有线性层组成的单步门控，
-h/c 由包装器在时间步之间显式传递。MLP/linear 在 BPTT 里作为无状态网络使用；
-LSTM 在普通 PPO 里每次收到 state=None，等价于固定零状态（状态功能退化）。
+循环模型内部不使用 torch 内置 LSTM/GRU/RNN；只有线性层组成的单步门控。
 Actor/Critic 只是 out_dim / msg_dim 不同，模型类本身完全通用。
 """
 from __future__ import annotations
@@ -51,11 +56,10 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
 class MLP(nn.Sequential):
     """与历史前馈检查点结构相同的两层 tanh MLP（msg_dim=0 时 state_dict 键仍为 0/2/4）。"""
 
-    STATEFUL = False
-    HIDDEN = 128
+    STATE_SIZES = []
 
     def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
-        hidden = self.HIDDEN
+        hidden = 128
         nn.Sequential.__init__(
             self,
             layer_init(nn.Linear(in_dim, hidden)),
@@ -74,19 +78,18 @@ class MLP(nn.Sequential):
             if name.isdigit():
                 out = layer(out)
         if self.msg_dim > 0:
-            return out, torch.tanh(self.msg_head(out)), None
-        return out, out.new_empty((out.shape[0], 0)), None
+            return out, torch.tanh(self.msg_head(out)), []
+        return out, out.new_empty((out.shape[0], 0)), []
 
 
 @register_model("mlp_shallow")
 class MLPShallow(nn.Sequential):
     """一层 tanh MLP。"""
 
-    STATEFUL = False
-    HIDDEN = 128
+    STATE_SIZES = []
 
     def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
-        hidden = self.HIDDEN
+        hidden = 128
         nn.Sequential.__init__(
             self,
             layer_init(nn.Linear(in_dim, hidden)),
@@ -103,15 +106,15 @@ class MLPShallow(nn.Sequential):
             if name.isdigit():
                 out = layer(out)
         if self.msg_dim > 0:
-            return out, torch.tanh(self.msg_head(out)), None
-        return out, out.new_empty((out.shape[0], 0)), None
+            return out, torch.tanh(self.msg_head(out)), []
+        return out, out.new_empty((out.shape[0], 0)), []
 
 
 @register_model("linear")
 class LinearModel(nn.Sequential):
     """单层线性模型。"""
 
-    STATEFUL = False
+    STATE_SIZES = []
 
     def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         nn.Sequential.__init__(self, layer_init(nn.Linear(in_dim, out_dim), std=out_std))
@@ -125,8 +128,8 @@ class LinearModel(nn.Sequential):
             if name.isdigit():
                 out = layer(out)
         if self.msg_dim > 0:
-            return out, torch.tanh(self.msg_head(out)), None
-        return out, out.new_empty((out.shape[0], 0)), None
+            return out, torch.tanh(self.msg_head(out)), []
+        return out, out.new_empty((out.shape[0], 0)), []
 
 
 class _LSTMCell(nn.Module):
@@ -159,58 +162,58 @@ class _LSTMCell(nn.Module):
 
 @register_model("lstm")
 class LSTMPolicy(nn.Module):
-    """单步有状态 LSTM(128)：out 头 / 可选 msg 头 + 新 h/c。state=None 时从零状态开始。"""
+    """单步有状态 LSTM：STATE_SIZES 声明 h/c 的宽度；state 是张量列表。"""
 
-    STATEFUL = True
-    HIDDEN = 128
+    STATE_SIZES = [128, 128]
 
     def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         super().__init__()
-        self.cell = _LSTMCell(in_dim, self.HIDDEN)
-        self.head = layer_init(nn.Linear(self.HIDDEN, out_dim), std=out_std)
+        hidden = self.STATE_SIZES[0]
+        self.cell = _LSTMCell(in_dim, hidden)
+        self.head = layer_init(nn.Linear(hidden, out_dim), std=out_std)
         self.msg_dim = msg_dim
         if msg_dim > 0:
-            self.msg_head = layer_init(nn.Linear(self.HIDDEN, msg_dim), std=0.01)
+            self.msg_head = layer_init(nn.Linear(hidden, msg_dim), std=0.01)
 
     def forward(self, x, state=None):
         batch = x.shape[0]
-        if state is None:
-            h = x.new_zeros((1, batch, self.HIDDEN))
-            c = x.new_zeros((1, batch, self.HIDDEN))
+        if state is None or len(state) == 0:
+            h = x.new_zeros((batch, self.STATE_SIZES[0]))
+            c = x.new_zeros((batch, self.STATE_SIZES[1]))
         else:
             h, c = state
-        h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
+        h, c = self.cell(x, h, c)
         out = self.head(h)
         msg = torch.tanh(self.msg_head(h)) if self.msg_dim > 0 else out.new_empty((batch, 0))
-        return out, msg, (h.unsqueeze(0), c.unsqueeze(0))
+        return out, msg, [h, c]
 
 
 @register_model("lstm_small")
 class LSTMPolicySmall(nn.Module):
-    """单步有状态 LSTM(64)：out 头 / 可选 msg 头 + 新 h/c。state=None 时从零状态开始。"""
+    """单步有状态 LSTM：STATE_SIZES 声明 h/c 的宽度；state 是张量列表。"""
 
-    STATEFUL = True
-    HIDDEN = 64
+    STATE_SIZES = [64, 64]
 
     def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         super().__init__()
-        self.cell = _LSTMCell(in_dim, self.HIDDEN)
-        self.head = layer_init(nn.Linear(self.HIDDEN, out_dim), std=out_std)
+        hidden = self.STATE_SIZES[0]
+        self.cell = _LSTMCell(in_dim, hidden)
+        self.head = layer_init(nn.Linear(hidden, out_dim), std=out_std)
         self.msg_dim = msg_dim
         if msg_dim > 0:
-            self.msg_head = layer_init(nn.Linear(self.HIDDEN, msg_dim), std=0.01)
+            self.msg_head = layer_init(nn.Linear(hidden, msg_dim), std=0.01)
 
     def forward(self, x, state=None):
         batch = x.shape[0]
-        if state is None:
-            h = x.new_zeros((1, batch, self.HIDDEN))
-            c = x.new_zeros((1, batch, self.HIDDEN))
+        if state is None or len(state) == 0:
+            h = x.new_zeros((batch, self.STATE_SIZES[0]))
+            c = x.new_zeros((batch, self.STATE_SIZES[1]))
         else:
             h, c = state
-        h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
+        h, c = self.cell(x, h, c)
         out = self.head(h)
         msg = torch.tanh(self.msg_head(h)) if self.msg_dim > 0 else out.new_empty((batch, 0))
-        return out, msg, (h.unsqueeze(0), c.unsqueeze(0))
+        return out, msg, [h, c]
 
 
 def build_model(name: str, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0) -> nn.Module:
