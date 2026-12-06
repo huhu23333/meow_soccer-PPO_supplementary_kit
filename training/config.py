@@ -34,23 +34,25 @@ class Config:
     cuda: bool = True
 
     # ---------------- 环境 ----------------
-    num_games: int = 124
-    """并行局数；每局只控制 A 队 2 人，所以 PPO 的 num_envs = 2 * num_games（31 对手 × 4 局）"""
+    num_games: int = 140
+    """并行局数；每局只控制 A 队 2 人，所以 PPO 的 num_envs = 2 * num_games（35 对手 × 4 局）"""
     threads: int = 4
     """环境与 torch 共用的 CPU 线程数"""
     train_opponents: list[str] = field(default_factory=lambda: [
-        "roles", "baseline", "midfield", "sparring",
-        "team1_a", "team1_b", "team2_a", "team2_b", "team3_a", "team3_b",
-        "team4_a", "team4_b", "team5_a", "team5_b", "team6_a", "team6_b",
+        "builtin_roles", "builtin_baseline", "builtin_midfield", "builtin_sparring",
+        "ep8_roles", "ep8_baseline", "ep8_midfield", "ep8_sparring",
+        "ep8_team1_a", "ep8_team1_b", "ep8_team2_a", "ep8_team2_b", "ep8_team3_a", "ep8_team3_b",
+        "ep8_team4_a", "ep8_team4_b", "ep8_team5_a", "ep8_team5_b", "ep8_team6_a", "ep8_team6_b",
         "ep13_astra", "ep13_opus", "ep13_neon", "ep13_qwen", "ep13_minimax",
         "ep13_deepseek", "ep13_kimi", "ep13_glm", "ep13_doubao",
         "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
         "ep13_baseline", "ep13_midfield", "ep13_sparring",
     ])
-    """训练对手列表：全部 31 个（4 个内置 bot + ep8_bots/ 下 12 支第 8 集队伍 + ep13_bots 的 15 份第 13 期 bot），
-    与 train_opp_games 一一对应。完整可复制列表与文件映射见 training/opponents.py 开头。"""
-    train_opp_games: list[int] = field(default_factory=lambda: [4] * 31)
-    """每个训练对手分到多少局；各局数之和必须等于 num_games（当前 31 × 4 = 124）"""
+    """训练对手列表：全部 35 个（4 个 builtin_* 内置实现 + ep8_bots/ 下 16 个第 8 集 bot
+    （其中 ep8_roles 复用内置 roles）+ ep13_bots 的 15 份第 13 期 bot），与 train_opp_games 一一对应。
+    完整可复制列表与文件映射见 training/opponents.py 开头。"""
+    train_opp_games: list[int] = field(default_factory=lambda: [4] * 35)
+    """每个训练对手分到多少局；各局数之和必须等于 num_games（当前 35 × 4 = 140）"""
     reward_shaping: float = 0.3
     """球靠近自己时的塑形奖励系数（0 = 只用进球 / 推进 / 失球奖励）"""
 
@@ -85,16 +87,17 @@ class Config:
     eval_games: int = 4
     """每个评测对手各打多少局（指标取这些局的平均）"""
     eval_opponents: list[str] = field(default_factory=lambda: [
-        "roles", "baseline", "midfield", "sparring",
-        "team1_a", "team1_b", "team2_a", "team2_b", "team3_a", "team3_b",
-        "team4_a", "team4_b", "team5_a", "team5_b", "team6_a", "team6_b",
+        "builtin_roles", "builtin_baseline", "builtin_midfield", "builtin_sparring",
+        "ep8_roles", "ep8_baseline", "ep8_midfield", "ep8_sparring",
+        "ep8_team1_a", "ep8_team1_b", "ep8_team2_a", "ep8_team2_b", "ep8_team3_a", "ep8_team3_b",
+        "ep8_team4_a", "ep8_team4_b", "ep8_team5_a", "ep8_team5_b", "ep8_team6_a", "ep8_team6_b",
         "ep13_astra", "ep13_opus", "ep13_neon", "ep13_qwen", "ep13_minimax",
         "ep13_deepseek", "ep13_kimi", "ep13_glm", "ep13_doubao",
         "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
         "ep13_baseline", "ep13_midfield", "ep13_sparring",
     ])
-    """评测对手列表：全部 31 个（4 个内置 bot + ep8_bots/ 下 12 支第 8 集队伍 + ep13_bots 的 15 份第 13 期 bot）。
-    每个对手各打 eval_games 局，TensorBoard 里同一指标按对手叠线。"""
+    """评测对手列表：全部 35 个（4 个 builtin_* 内置实现 + ep8_bots/ 下 16 个第 8 集 bot
+    + ep13_bots 的 15 份第 13 期 bot）。每个对手各打 eval_games 局，TensorBoard 里同一指标按对手叠线。"""
     eval_seed: int = 1001
     """评测使用的固定种子（每次评测相同，便于横向对比）"""
 

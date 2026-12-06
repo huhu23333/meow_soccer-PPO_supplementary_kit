@@ -1,20 +1,21 @@
 """对手配组 / 解析（唯一入口）。
 
 受支持的对手（可直接复制到 config.py 的 train_opponents / eval_opponents）：
-    ["roles", "baseline", "midfield", "sparring",
-     "team1_a", "team1_b", "team2_a", "team2_b", "team3_a", "team3_b",
-     "team4_a", "team4_b", "team5_a", "team5_b", "team6_a", "team6_b",
+    ["builtin_roles", "builtin_baseline", "builtin_midfield", "builtin_sparring",
+     "ep8_roles", "ep8_baseline", "ep8_midfield", "ep8_sparring",
+     "ep8_team1_a", "ep8_team1_b", "ep8_team2_a", "ep8_team2_b", "ep8_team3_a", "ep8_team3_b",
+     "ep8_team4_a", "ep8_team4_b", "ep8_team5_a", "ep8_team5_b", "ep8_team6_a", "ep8_team6_b",
      "ep13_astra", "ep13_opus", "ep13_neon", "ep13_qwen", "ep13_minimax",
      "ep13_deepseek", "ep13_kimi", "ep13_glm", "ep13_doubao",
      "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
      "ep13_baseline", "ep13_midfield", "ep13_sparring"]
 
-- 前 4 个是内置 bot：由 kit/train/envlib.cpp 编进 libsoccer_env 内部实现（最快，无子进程）。
-- team* 是 ep8_bots/ 下的第 8 集官方 AI 可执行文件，按“同前缀主程序 + .partner”成队，不拆散：
-  主程序控制 B 队 0 号（IDX 0），.partner 控制 1 号（IDX 1）；没有 .partner 的队伍（team3_b、team5_a）
-  两个位置都用主程序。
-- ep13_* 是 ep13_bots/ 下的第 13 期官方 bot：一份程序同时打两个位置，B 队 0/1 号都用同一个
-  可执行文件（其中 ep13_baseline / ep13_midfield / ep13_sparring 与内置陪练行为一致）。
+- builtin_*：4 个内置 bot，由 kit/train/envlib.cpp 编进 libsoccer_env 内部实现（最快，无子进程）。
+- ep8_*：ep8_bots/ 下的第 8 集官方 bot。ep8_baseline / ep8_midfield / ep8_sparring 是一份程序
+  打两个位置；ep8_team* 按“同前缀主程序 + .partner”成队，不拆散（主程序 IDX 0，.partner IDX 1），
+  没有 .partner 的 ep8_team3_b / ep8_team5_a 两个位置都用主程序；
+  ep8_bots 里没有 roles 可执行文件，ep8_roles 复用内置 roles。
+- ep13_*：ep13_bots/ 下的第 13 期官方 bot，一份程序同时打两个位置（B 队 0/1 号都用同一个文件）。
 - 本文件只按 kit/RULES.md 实现选手协议（7 行 header、每步 6 行局面、1 行动作）；
   物理/裁判仍由 kit 的 soccer_env 跑（env.raw / env.step_raw），不修改 kit 里的任何代码。
 """
@@ -24,38 +25,45 @@ import json
 import os
 import select
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 
 import numpy as np
 
-from config import KIT, ROOT, TRAIN
-
-if str(TRAIN) not in sys.path:
-    sys.path.insert(0, str(TRAIN))
-
-from soccer_env import BUILTIN, BUILTIN_ALIAS  # noqa: E402
+from config import KIT, ROOT
 
 EP8_DIR = ROOT / "ep8_bots"
 EP13_DIR = ROOT / "ep13_bots"
 
-BUILTIN_OPPONENTS = ("roles", "baseline", "midfield", "sparring")
+# 内置实现的选项名 -> 传给 SoccerEnv.set_opp 的内置 bot 名
+BUILTIN_OPTIONS = {
+    "builtin_roles": "roles",
+    "builtin_baseline": "baseline",
+    "builtin_midfield": "midfield",
+    "builtin_sparring": "sparring",
+}
 
-# 队伍名 -> (B 队 0 号程序, B 队 1 号程序)；程序名相对于 ep8_bots/；None 表示用主程序兼任
-TEAM_FILES = {
-    "team1_a": ("team1_a", "team1_a.partner"),
-    "team1_b": ("team1_b", "team1_b.partner"),
-    "team2_a": ("team2_a", "team2_a.partner"),
-    "team2_b": ("team2_b", "team2_b.partner"),
-    "team3_a": ("team3_a", "team3_a.partner"),
-    "team3_b": ("team3_b", None),
-    "team4_a": ("team4_a", "team4_a.partner"),
-    "team4_b": ("team4_b", "team4_b.partner"),
-    "team5_a": ("team5_a", None),
-    "team5_b": ("team5_b", "team5_b.partner"),
-    "team6_a": ("team6_a", "team6_a.partner"),
-    "team6_b": ("team6_b", "team6_b.partner"),
+# ep8_bots 里没有 roles 可执行文件；ep8_roles 复用内置 roles
+EP8_ROLES_OPTION = "ep8_roles"
+EP8_ROLES_BUILTIN = "roles"
+
+# ep8 选项名 -> (B 队 0 号程序, B 队 1 号程序)；程序名相对于 ep8_bots/；None 表示用主程序兼任
+EP8_FILES = {
+    "ep8_baseline": ("baseline", None),
+    "ep8_midfield": ("midfield", None),
+    "ep8_sparring": ("sparring", None),
+    "ep8_team1_a": ("team1_a", "team1_a.partner"),
+    "ep8_team1_b": ("team1_b", "team1_b.partner"),
+    "ep8_team2_a": ("team2_a", "team2_a.partner"),
+    "ep8_team2_b": ("team2_b", "team2_b.partner"),
+    "ep8_team3_a": ("team3_a", "team3_a.partner"),
+    "ep8_team3_b": ("team3_b", None),
+    "ep8_team4_a": ("team4_a", "team4_a.partner"),
+    "ep8_team4_b": ("team4_b", "team4_b.partner"),
+    "ep8_team5_a": ("team5_a", None),
+    "ep8_team5_b": ("team5_b", "team5_b.partner"),
+    "ep8_team6_a": ("team6_a", "team6_a.partner"),
+    "ep8_team6_b": ("team6_b", "team6_b.partner"),
 }
 
 # 第 13 期 bot 名 -> ep13_bots/ 下的程序名；一份程序同时打两个位置（B 队 0/1 号共用）
@@ -77,10 +85,9 @@ EP13_FILES = {
     "ep13_sparring": "sparring",
 }
 
-SUPPORTED_OPPONENTS = BUILTIN_OPPONENTS + tuple(TEAM_FILES) + tuple(EP13_FILES)
-
-# 内置 bot 的规范名与别名（soccer_env 内部接受的名字）
-BUILTIN_NAMES = frozenset(BUILTIN) | frozenset(BUILTIN_ALIAS)
+SUPPORTED_OPPONENTS = (
+    tuple(BUILTIN_OPTIONS) + (EP8_ROLES_OPTION,) + tuple(EP8_FILES) + tuple(EP13_FILES)
+)
 
 # 协议 header 的数值：物理参数取 kit/soccer.hpp 的 Config 默认值（envlib 也用这份默认值），
 # 步数 / 僵局步数 / 每步时限取 kit/config.json 的 limits，MSG 上限取 kit/RULES.md。
@@ -104,19 +111,23 @@ class OpponentSpec:
 
 
 def resolve_opponent(name: str) -> OpponentSpec:
-    """把 config 里的对手名解析成内置 bot 或外部队伍；未知名字直接报错并列出可选项。"""
-    if name in BUILTIN_NAMES:
-        return OpponentSpec(name=name, builtin=name, exes=None)
-    if name in TEAM_FILES:
-        main, partner = TEAM_FILES[name]
+    """把 config 里的对手名解析成内置 bot（builtin_*）、第 8 集 bot（ep8_*）或第 13 期 bot（ep13_*）。"""
+    if name in BUILTIN_OPTIONS:
+        return OpponentSpec(name=name, builtin=BUILTIN_OPTIONS[name], exes=None)
+    if name == EP8_ROLES_OPTION:
+        return OpponentSpec(name=name, builtin=EP8_ROLES_BUILTIN, exes=None)
+    if name in EP8_FILES:
+        main, partner = EP8_FILES[name]
         exes = (str(EP8_DIR / main), str(EP8_DIR / (partner or main)))
     elif name in EP13_FILES:
         exe = str(EP13_DIR / EP13_FILES[name])
         exes = (exe, exe)  # 一份程序同时打两个位置
     else:
+        ep8_names = [EP8_ROLES_OPTION] + list(EP8_FILES)
         raise SystemExit(
-            f"未知对手 {name!r}。支持的内置对手：{list(BUILTIN_OPPONENTS)}；"
-            f"支持的第 8 集队伍（ep8_bots/）：{list(TEAM_FILES)}；支持的 ep13 bot：{list(EP13_FILES)}"
+            f"未知对手 {name!r}。支持的内置实现：{list(BUILTIN_OPTIONS)}；"
+            f"支持的第 8 集 bot（ep8_bots/）：{ep8_names}；"
+            f"支持的第 13 期 bot（ep13_bots/）：{list(EP13_FILES)}"
         )
     for path in exes:
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):

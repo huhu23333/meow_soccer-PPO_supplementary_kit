@@ -7,9 +7,9 @@
 - 续训不恢复随机数状态：config 未修改时，权重、优化器状态、LR / 步数进度等与不中断训练在统计上
   一致，但随机序列不同，不保证逐位一致。
 - 训练时按 train_opponents / train_opp_games 把 num_games 局分配给多个对手（局数之和须等于 num_games）。
-- 对手名可选用内置陪练 roles / baseline / midfield / sparring、ep8_bots/ 下的第 8 集队伍
-  （如 team1_a，同前缀 <name> 与 <name>.partner 成队）、ep13_bots/ 下的第 13 期 bot
-  （如 ep13_astra，一份程序同时打两个位置）；评测同样适用。
+- 对手名分三类：builtin_*（4 个内置实现）、ep8_*（ep8_bots/ 下的第 8 集 bot，
+  ep8_team* 同前缀 <name> 与 <name>.partner 成队，ep8_roles 复用内置 roles）、
+  ep13_*（ep13_bots/ 下的第 13 期 bot，一份程序同时打两个位置）；评测同样适用。
 - Actor / Critic 模型定义在 training/models.py；前处理 / 后处理 / reset 在 training/wrapper.py 的 Wrapper
   包装器里，模型的输入输出维度由包装器声明自动确定（不在 config 里配置）。
   续训时结构或输入输出尺寸不一致会拒绝启动；仅名称不同、或旧检查点没有记录模型名时，都会在 CLI 询问是否确认转换。
