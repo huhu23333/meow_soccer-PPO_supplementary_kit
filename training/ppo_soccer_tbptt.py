@@ -458,7 +458,7 @@ def run(cfg: Config = CONFIG) -> None:
 
                 for chunk_start in chunk_starts:
                     chunk_end = min(chunk_start + seq_chunk, num_steps)
-                    chunk_w = step_weights[chunk_start:chunk_end]
+                    chunk_w = step_weights[chunk_start:chunk_end].repeat_interleave(len(mb_games))
                     wsum = chunk_w.sum()
                     if chunk_start == 0:
                         chunk_state = mb_state0
@@ -523,7 +523,9 @@ def run(cfg: Config = CONFIG) -> None:
                         v_terms = 0.5 * (newvalue - b_returns[chunk_flat]) ** 2
                     v_sum = (v_terms * chunk_w).sum()
                     ent_sum = (entropy * chunk_w).sum()
-                    loss = (pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum) / num_steps
+                    loss = (pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum) / (
+                        num_steps * len(mb_games)
+                    )
 
                     loss.backward()
                     stats["pg"] += pg_sum.item()

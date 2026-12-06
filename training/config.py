@@ -61,7 +61,7 @@ class Config:
     """球靠近自己时的塑形奖励系数（0 = 只用进球 / 推进 / 失球奖励）"""
 
     # ---------------- PPO 算法 ----------------
-    total_timesteps: int = 1_000_000
+    total_timesteps: int = 10_000_000
     learning_rate: float = 2.5e-4
     num_steps: int = 128
     """每次 rollout 的步数；TBPTT 版本中它也是单条轨迹的最大长度"""
@@ -135,9 +135,9 @@ class Config:
     """True 时必须 player0_model == player1_model，两名队友共用同一个 Actor 实例（共享权重）；
     True 但两个模型名不同会直接拒绝运行；
     False 时分别建两个 Actor（同名也建两套独立权重）"""
-    critic0_model: str = "lstm"
+    critic0_model: str = "mlp"
     """0 号队友的 Critic 模型名（任意内置模型）；与 Actor 独立配置"""
-    critic1_model: str = "lstm"
+    critic1_model: str = "mlp"
     """1 号队友的 Critic 模型名"""
     share_teammate_critic: bool = True
     """True 时必须 critic0_model == critic1_model，两名队友共用同一个 Critic 实例（共享权重）；
