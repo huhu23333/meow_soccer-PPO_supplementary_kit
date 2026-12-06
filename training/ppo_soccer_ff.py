@@ -10,8 +10,9 @@
 - 对手名分三类：builtin_*（4 个内置实现）、ep8_*（ep8_bots/ 下的第 8 集 bot，
   ep8_team* 同前缀 <name> 与 <name>.partner 成队，ep8_roles 复用内置 roles）、
   ep13_*（ep13_bots/ 下的第 13 期 bot，一份程序同时打两个位置）；评测同样适用。
-- Actor / Critic 模型定义在 training/models.py；前处理 / 后处理 / reset 在 training/wrapper.py 的 Wrapper
-  包装器里，模型的输入输出维度由包装器声明自动确定（不在 config 里配置）。
+- 模型定义在 training/models.py，使用统一构造 / 前向接口；普通 PPO 不使用循环状态和消息：
+  state 传 None、msg_dim=0（循环模型在此模式下退化为固定零状态）。前处理 / 后处理 / reset 在
+  training/wrapper.py 的 Wrapper 包装器里，模型的输入输出维度由包装器声明自动确定。
   续训时结构或输入输出尺寸不一致会拒绝启动；仅名称不同、或旧检查点没有记录模型名时，都会在 CLI 询问是否确认转换。
 - TensorBoard 的 charts/steps 同时记录当前 global_step（斜率 1 的直线）与 total_timesteps（水平线）。
 - 每 eval_every_iters 轮（iter）在当前轮更新结束后评测一次：对 eval_opponents 里每个对手各打 eval_games 局，

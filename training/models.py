@@ -1,27 +1,34 @@
-"""Actor / Critic 模型定义（按名称注册，可单独修改本文件增加新模型）。
+"""统一模型定义（按名字注册，可单独修改本文件增加新模型）。
 
-前馈模型（可直接复制到 config.py 的 actor_model / critic_model）：
-    "mlp"           # 两层 tanh MLP：in -> 128 -> 128 -> out（与历史检查点兼容）
-    "mlp_shallow"   # 一层 tanh MLP：in -> 128 -> out
-    "linear"        # 单层线性：in -> out
+所有模型使用同一套构造/前向接口，Actor、Critic、普通 PPO 和 TBPTT 都可以选任意内置模型：
 
-循环 Actor（ppo_soccer_tbptt.py，config 的 player0_model / player1_model）：
-    "lstm"          # 手写单步 LSTM 单元(128) -> 动作 / 消息头
-    "lstm_small"    # 手写单步 LSTM 单元(64) -> 动作 / 消息头
-循环 Critic（同一训练器，config 的 critic0_model / critic1_model）：
-    "lstm"          # 手写单步 LSTM 单元(128) -> 价值头
-    "lstm_small"    # 手写单步 LSTM 单元(64) -> 价值头
-注意：循环 Actor / Critic 内部都不使用 torch 内置 LSTM/GRU/RNN；只含线性层等单步结构，
-h/c 状态由包装器在时间步之间显式传递。
+    build_model(name, in_dim, out_dim, *, out_std=1.0, msg_dim=0)
+    forward(x, state=None) -> (out, msg, new_state)
 
-前馈模型的隐藏层宽度直接写死在各模型类里（不再作为 config 参数），构造为
-cls(in_dim, out_dim, out_std=...)：输入头按 in_dim、输出头按 out_dim 自动建立。
+    - out:       (B, out_dim)，动作 logit 或价值（由 out_dim 决定）
+    - msg:       (B, msg_dim)，msg_dim=0 时是空张量 (B, 0)（普通 PPO / Critic 用空值代替）
+    - new_state: None（无状态模型）或 (h, c)（循环模型；MLP 收到 state 也不使用，返回 None）
+
+内置模型：
+    "mlp"           # 两层 tanh MLP（无状态）
+    "mlp_shallow"   # 一层 tanh MLP（无状态）
+    "linear"        # 单层线性（无状态）
+    "lstm"          # 手写单步 LSTM(128)（有状态）
+    "lstm_small"    # 手写单步 LSTM(64)（有状态）
+
+循环模型内部不使用 torch 内置 LSTM/GRU/RNN；只有线性层组成的单步门控，
+h/c 由包装器在时间步之间显式传递。MLP/linear 在 BPTT 里作为无状态网络使用；
+LSTM 在普通 PPO 里每次收到 state=None，等价于固定零状态（状态功能退化）。
+Actor/Critic 只是 out_dim / msg_dim 不同，模型类本身完全通用。
 """
 from __future__ import annotations
 
 import numpy as np
 import torch
 import torch.nn as nn
+
+# 队友之间传递的消息维度（TBPTT 的 Actor 用；Critic / 普通 PPO 用 0 维空消息）
+MSG_DIM = 8
 
 MODEL_CLASSES: dict[str, type[nn.Module]] = {}
 
@@ -42,82 +49,84 @@ def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
 
 @register_model("mlp")
 class MLP(nn.Sequential):
-    """与历史检查点结构完全相同的两层 tanh MLP（state_dict 键为 0/2/4）。"""
+    """与历史前馈检查点结构相同的两层 tanh MLP（msg_dim=0 时 state_dict 键仍为 0/2/4）。"""
 
+    STATEFUL = False
     HIDDEN = 128
 
-    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0):
+    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         hidden = self.HIDDEN
-        super().__init__(
+        nn.Sequential.__init__(
+            self,
             layer_init(nn.Linear(in_dim, hidden)),
             nn.Tanh(),
             layer_init(nn.Linear(hidden, hidden)),
             nn.Tanh(),
             layer_init(nn.Linear(hidden, out_dim), std=out_std),
         )
+        self.msg_dim = msg_dim
+        if msg_dim > 0:
+            self.msg_head = layer_init(nn.Linear(out_dim, msg_dim), std=0.01)
+
+    def forward(self, x, state=None):
+        out = x
+        for name, layer in self.named_children():
+            if name.isdigit():
+                out = layer(out)
+        if self.msg_dim > 0:
+            return out, torch.tanh(self.msg_head(out)), None
+        return out, out.new_empty((out.shape[0], 0)), None
 
 
 @register_model("mlp_shallow")
 class MLPShallow(nn.Sequential):
     """一层 tanh MLP。"""
 
+    STATEFUL = False
     HIDDEN = 128
 
-    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0):
+    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         hidden = self.HIDDEN
-        super().__init__(
+        nn.Sequential.__init__(
+            self,
             layer_init(nn.Linear(in_dim, hidden)),
             nn.Tanh(),
             layer_init(nn.Linear(hidden, out_dim), std=out_std),
         )
+        self.msg_dim = msg_dim
+        if msg_dim > 0:
+            self.msg_head = layer_init(nn.Linear(out_dim, msg_dim), std=0.01)
+
+    def forward(self, x, state=None):
+        out = x
+        for name, layer in self.named_children():
+            if name.isdigit():
+                out = layer(out)
+        if self.msg_dim > 0:
+            return out, torch.tanh(self.msg_head(out)), None
+        return out, out.new_empty((out.shape[0], 0)), None
 
 
 @register_model("linear")
 class LinearModel(nn.Sequential):
     """单层线性模型。"""
 
-    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0):
-        super().__init__(layer_init(nn.Linear(in_dim, out_dim), std=out_std))
+    STATEFUL = False
 
+    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
+        nn.Sequential.__init__(self, layer_init(nn.Linear(in_dim, out_dim), std=out_std))
+        self.msg_dim = msg_dim
+        if msg_dim > 0:
+            self.msg_head = layer_init(nn.Linear(out_dim, msg_dim), std=0.01)
 
-def build_model(name: str, in_dim: int, out_dim: int, out_std: float = 1.0) -> nn.Module:
-    """按名字构造模型；in_dim / out_dim 决定输入头与输出头。"""
-    cls = MODEL_CLASSES.get(name)
-    if cls is None:
-        raise SystemExit(f"未知模型 {name!r}；可用模型：{sorted(MODEL_CLASSES)}（见 training/models.py）")
-    return cls(in_dim, out_dim, out_std=out_std)
-
-
-def model_structure(model: nn.Module):
-    """返回 [(参数名, shape), ...]，用于比较检查点与 config 指定模型的结构是否一致。"""
-    return sorted((k, tuple(v.shape)) for k, v in model.state_dict().items())
-
-
-# ================= 循环模型（ppo_soccer_tbptt.py 的队友 Actor / Critic） =================
-# 不使用 torch 内置的 LSTM/GRU/RNN（它们把时间步状态藏在模块内部）。
-# 这里只实现“单步”的线性门控单元，h/c 由包装器显式传入/传出，
-# 时间步之间的状态传递全部在 TeamLSTMWrapper 里完成。
-# 队友之间传递的消息维度；所有循环模型共用同一个消息维度，方便互换/共享网络。
-MSG_DIM = 8
-
-RECURRENT_MODEL_CLASSES: dict[str, type[nn.Module]] = {}
-RECURRENT_CRITIC_CLASSES: dict[str, type[nn.Module]] = {}
-
-
-def register_recurrent_model(name: str):
-    def deco(cls):
-        RECURRENT_MODEL_CLASSES[name] = cls
-        return cls
-
-    return deco
-
-
-def register_recurrent_critic_model(name: str):
-    def deco(cls):
-        RECURRENT_CRITIC_CLASSES[name] = cls
-        return cls
-
-    return deco
+    def forward(self, x, state=None):
+        out = x
+        for name, layer in self.named_children():
+            if name.isdigit():
+                out = layer(out)
+        if self.msg_dim > 0:
+            return out, torch.tanh(self.msg_head(out)), None
+        return out, out.new_empty((out.shape[0], 0)), None
 
 
 class _LSTMCell(nn.Module):
@@ -132,7 +141,6 @@ class _LSTMCell(nn.Module):
         nn.init.orthogonal_(self.linear_hh.weight)
         nn.init.zeros_(self.linear_ih.bias)
         nn.init.zeros_(self.linear_hh.bias)
-        # 遗忘门偏置初始化为 1，训练初期更容易保留历史
         with torch.no_grad():
             self.linear_ih.bias[hidden_size : 2 * hidden_size].fill_(1.0)
             self.linear_hh.bias[hidden_size : 2 * hidden_size].fill_(1.0)
@@ -149,83 +157,70 @@ class _LSTMCell(nn.Module):
         return h, c
 
 
-class _LSTMPolicy(nn.Module):
-    """单步循环 Actor：当前步特征 + 显式 h/c -> 动作 logit / 消息 + 新 h/c。
+@register_model("lstm")
+class LSTMPolicy(nn.Module):
+    """单步有状态 LSTM(128)：out 头 / 可选 msg 头 + 新 h/c。state=None 时从零状态开始。"""
 
-    模块内部不保存任何跨时间步状态；forward(x, (h, c)) 返回
-    (action_logits, message, (new_h, new_c))，h/c 由 TeamLSTMWrapper 传递。
-    Critic 已拆成独立网络（见 _LSTMCritic / build_recurrent_critic_model）。
-    """
-
+    STATEFUL = True
     HIDDEN = 128
 
-    def __init__(self, in_dim: int, action_dim: int):
+    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         super().__init__()
         self.cell = _LSTMCell(in_dim, self.HIDDEN)
-        self.actor = layer_init(nn.Linear(self.HIDDEN, action_dim), std=0.01)
-        self.message = layer_init(nn.Linear(self.HIDDEN, MSG_DIM), std=0.01)
+        self.head = layer_init(nn.Linear(self.HIDDEN, out_dim), std=out_std)
+        self.msg_dim = msg_dim
+        if msg_dim > 0:
+            self.msg_head = layer_init(nn.Linear(self.HIDDEN, msg_dim), std=0.01)
 
-    def forward(self, x, state):
-        h, c = state
+    def forward(self, x, state=None):
+        batch = x.shape[0]
+        if state is None:
+            h = x.new_zeros((1, batch, self.HIDDEN))
+            c = x.new_zeros((1, batch, self.HIDDEN))
+        else:
+            h, c = state
         h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
-        return (
-            self.actor(h),
-            torch.tanh(self.message(h)),
-            (h.unsqueeze(0), c.unsqueeze(0)),
-        )
+        out = self.head(h)
+        msg = torch.tanh(self.msg_head(h)) if self.msg_dim > 0 else out.new_empty((batch, 0))
+        return out, msg, (h.unsqueeze(0), c.unsqueeze(0))
 
 
-class _LSTMCritic(nn.Module):
-    """单步循环 Critic：当前步特征 + 显式 h/c -> 价值 + 新 h/c。
+@register_model("lstm_small")
+class LSTMPolicySmall(nn.Module):
+    """单步有状态 LSTM(64)：out 头 / 可选 msg 头 + 新 h/c。state=None 时从零状态开始。"""
 
-    模块内部不保存任何跨时间步状态；forward(x, (h, c)) 返回
-    (value, (new_h, new_c))，h/c 由 TeamLSTMWrapper 传递。
-    """
+    STATEFUL = True
+    HIDDEN = 64
 
-    HIDDEN = 128
-
-    def __init__(self, in_dim: int):
+    def __init__(self, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0):
         super().__init__()
         self.cell = _LSTMCell(in_dim, self.HIDDEN)
-        self.value = layer_init(nn.Linear(self.HIDDEN, 1), std=1.0)
+        self.head = layer_init(nn.Linear(self.HIDDEN, out_dim), std=out_std)
+        self.msg_dim = msg_dim
+        if msg_dim > 0:
+            self.msg_head = layer_init(nn.Linear(self.HIDDEN, msg_dim), std=0.01)
 
-    def forward(self, x, state):
-        h, c = state
+    def forward(self, x, state=None):
+        batch = x.shape[0]
+        if state is None:
+            h = x.new_zeros((1, batch, self.HIDDEN))
+            c = x.new_zeros((1, batch, self.HIDDEN))
+        else:
+            h, c = state
         h, c = self.cell(x, h.squeeze(0), c.squeeze(0))
-        return self.value(h).flatten(), (h.unsqueeze(0), c.unsqueeze(0))
+        out = self.head(h)
+        msg = torch.tanh(self.msg_head(h)) if self.msg_dim > 0 else out.new_empty((batch, 0))
+        return out, msg, (h.unsqueeze(0), c.unsqueeze(0))
 
 
-@register_recurrent_model("lstm")
-class LSTMPolicy(_LSTMPolicy):
-    HIDDEN = 128
-
-
-@register_recurrent_model("lstm_small")
-class LSTMPolicySmall(_LSTMPolicy):
-    HIDDEN = 64
-
-
-@register_recurrent_critic_model("lstm")
-class LSTMCritic(_LSTMCritic):
-    HIDDEN = 128
-
-
-@register_recurrent_critic_model("lstm_small")
-class LSTMCriticSmall(_LSTMCritic):
-    HIDDEN = 64
-
-
-def build_recurrent_model(name: str, in_dim: int, action_dim: int) -> nn.Module:
-    """按名字构造循环 Actor；输入维度由包装器决定（obs + 队友消息），输出动作维度。"""
-    cls = RECURRENT_MODEL_CLASSES.get(name)
+def build_model(name: str, in_dim: int, out_dim: int, out_std: float = 1.0, msg_dim: int = 0) -> nn.Module:
+    """按名字构造统一模型；Actor/Critic、普通 PPO / TBPTT 都用这一个入口。"""
+    cls = MODEL_CLASSES.get(name)
     if cls is None:
-        raise SystemExit(f"未知循环 Actor 模型 {name!r}；可用：{sorted(RECURRENT_MODEL_CLASSES)}（见 training/models.py）")
-    return cls(in_dim, action_dim)
+        raise SystemExit(f"未知模型 {name!r}；可用模型：{sorted(MODEL_CLASSES)}（见 training/models.py）")
+    return cls(in_dim, out_dim, out_std=out_std, msg_dim=msg_dim)
 
 
-def build_recurrent_critic_model(name: str, in_dim: int) -> nn.Module:
-    """按名字构造循环 Critic；输入维度由包装器决定（obs + 队友消息），输出 1 维价值。"""
-    cls = RECURRENT_CRITIC_CLASSES.get(name)
-    if cls is None:
-        raise SystemExit(f"未知循环 Critic 模型 {name!r}；可用：{sorted(RECURRENT_CRITIC_CLASSES)}（见 training/models.py）")
-    return cls(in_dim)
+def model_structure(model: nn.Module):
+    """返回 [(参数名, shape), ...]，用于比较检查点与 config 指定模型的结构是否一致。"""
+    return sorted((k, tuple(v.shape)) for k, v in model.state_dict().items())

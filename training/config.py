@@ -114,9 +114,9 @@ class Config:
     # 二、仅普通 PPO（training/ppo_soccer_ff.py）使用
     # =========================================================================
     actor_model: str = "mlp"
-    """Actor 使用的模型名（见 training/models.py 开头的前馈模型列表）"""
+    """Actor 使用的模型名（任意内置模型；普通 PPO 传 state=None，循环模型会退化为固定零状态）"""
     critic_model: str = "mlp"
-    """Critic 使用的模型名（同上）；隐藏层宽度写死在 training/models.py 的模型类里"""
+    """Critic 使用的模型名（任意内置模型；msg_dim=0，不接收消息）"""
 
     # =========================================================================
     # 三、仅 TBPTT（training/ppo_soccer_tbptt.py）使用
@@ -124,17 +124,17 @@ class Config:
 
     # ---------------- 两名队友的 Actor / Critic 网络 ----------------
     player0_model: str = "lstm"
-    """0 号队友使用的循环 Actor 模型名（见 training/models.py 的循环模型列表）"""
+    """0 号队友的 Actor 模型名（任意内置模型；MLP 对应无状态槽位 None）"""
     player1_model: str = "lstm"
-    """1 号队友的循环 Actor 模型名"""
+    """1 号队友的 Actor 模型名"""
     share_teammate_network: bool = True
     """True 时必须 player0_model == player1_model，两名队友共用同一个 Actor 实例（共享权重）；
     True 但两个模型名不同会直接拒绝运行；
     False 时分别建两个 Actor（同名也建两套独立权重）"""
     critic0_model: str = "lstm"
-    """0 号队友的循环 Critic 模型名（lstm / lstm_small）；与 Actor 独立配置"""
+    """0 号队友的 Critic 模型名（任意内置模型）；与 Actor 独立配置"""
     critic1_model: str = "lstm"
-    """1 号队友的循环 Critic 模型名"""
+    """1 号队友的 Critic 模型名"""
     share_teammate_critic: bool = True
     """True 时必须 critic0_model == critic1_model，两名队友共用同一个 Critic 实例（共享权重）；
     True 但两个模型名不同会直接拒绝运行；

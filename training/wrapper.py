@@ -30,7 +30,7 @@ from config import TRAIN
 if str(TRAIN) not in sys.path:
     sys.path.insert(0, str(TRAIN))
 
-from models import MSG_DIM, build_model, build_recurrent_critic_model, build_recurrent_model  # noqa: E402
+from models import MSG_DIM, build_model  # noqa: E402
 from soccer_env import N_KICK, N_MOVE, OBS_DIM  # noqa: E402
 
 
@@ -46,8 +46,9 @@ class Wrapper(nn.Module):
     def __init__(self, actor_model: str, critic_model: str):
         super().__init__()
         # 子模块名保持 pi / vf：与历史检查点的 state_dict 键（pi.* / vf.*）兼容
-        self.pi = build_model(actor_model, self.INPUT_DIM, self.ACTOR_OUT_DIM, out_std=0.01)
-        self.vf = build_model(critic_model, self.INPUT_DIM, self.CRITIC_OUT_DIM, out_std=1.0)
+        # 统一模型接口；普通 PPO 不使用循环状态和消息，msg_dim=0、state 传 None
+        self.pi = build_model(actor_model, self.INPUT_DIM, self.ACTOR_OUT_DIM, out_std=0.01, msg_dim=0)
+        self.vf = build_model(critic_model, self.INPUT_DIM, self.CRITIC_OUT_DIM, out_std=1.0, msg_dim=0)
         self.reset()
 
     def dims(self) -> dict:
@@ -83,25 +84,27 @@ class Wrapper(nn.Module):
     def act(self, obs, device=None):
         """采样动作，返回 action/logprob/entropy/value。"""
         x = self.preprocess(obs, device)
-        out = self.postprocess(self.pi(x))
-        out["value"] = self.vf(x).flatten()
+        actor_out, _, _ = self.pi(x, None)
+        out = self.postprocess(actor_out)
+        out["value"] = self.vf(x, None)[0].flatten()
         return out
 
     def evaluate(self, obs, action, device=None):
         """对给定动作重算 logprob/entropy/value（PPO 更新用）。"""
         x = self.preprocess(obs, device)
-        out = self.postprocess(self.pi(x), action)
-        out["value"] = self.vf(x).flatten()
+        actor_out, _, _ = self.pi(x, None)
+        out = self.postprocess(actor_out, action)
+        out["value"] = self.vf(x, None)[0].flatten()
         return out
 
     def value(self, obs, device=None):
         x = self.preprocess(obs, device)
-        return self.vf(x).flatten()
+        return self.vf(x, None)[0].flatten()
 
     def greedy_action(self, obs, device=None):
         """确定性动作（评测用）：对移动、踢球 logit 分别取 argmax。"""
         x = self.preprocess(obs, device)
-        logits = self.pi(x)
+        logits = self.pi(x, None)[0]
         return torch.stack([logits[:, :N_MOVE].argmax(dim=1), logits[:, N_MOVE:].argmax(dim=1)], dim=-1)
 
     # ---------------- 与环境同步的 reset ----------------
@@ -118,9 +121,11 @@ class TeamLSTMWrapper(nn.Module):
 
     固定的 BPTT 状态形式（训练器只依赖下面这些接口；消息怎么算由本类决定）：
         state = (h0, c0, msg0, h1, c1, msg1, ch0, cc0, ch1, cc1)
-            h0/c0, h1/c1: (1, G, H_actor)，两名队友各自的 Actor LSTM 状态
+            h0/c0, h1/c1: (1, G, H_actor)，两名队友各自的 Actor 状态；无状态模型（MLP）为 None
             msg0/msg1:    (G, MSG_DIM)，各自上一步发出的消息，下一步给队友用
-            ch0/cc0, ch1/cc1: (1, G, H_critic)，两名队友各自的 Critic LSTM 状态
+            ch0/cc0, ch1/cc1: (1, G, H_critic)，两名队友各自的 Critic 状态；无状态模型为 None
+        （MLP/linear 在 BPTT 中作为无状态 Actor/Critic 使用；LSTM 在普通 PPO 中每次收到 state=None，
+         等价于固定零状态，循环功能退化为 stateless。）
         initial_state(G, device) -> 初始 state（h/c/msg 全零）
         act(obs_pair, done, state)：
             obs_pair (G, 2, OBS_DIM)，done (G,) 标记该局是否刚结束（先清零该局状态），
@@ -167,14 +172,18 @@ class TeamLSTMWrapper(nn.Module):
                 f"当前 player0_model={player0_model!r} != player1_model={player1_model!r}。"
                 "如果要分别使用两个网络，请把 share_teammate_network 设为 False。"
             )
-        net0 = build_recurrent_model(player0_model, self.INPUT_DIM, self.ACTION_DIM)
+        net0 = build_model(
+            player0_model, self.INPUT_DIM, self.ACTION_DIM, out_std=0.01, msg_dim=MSG_DIM
+        )
         if share_network and player0_model == player1_model:
-            # 同一个网络实例：两名队友共享权重，但各自维护 LSTM 状态/消息
+            # 同一个网络实例：两名队友共享权重，但各自维护状态/消息
             self.models = nn.ModuleList([net0])
             self._player_indices = (0, 0)
         else:
             # 分别建两个网络（即使模型名相同也是两套独立权重）
-            net1 = build_recurrent_model(player1_model, self.INPUT_DIM, self.ACTION_DIM)
+            net1 = build_model(
+                player1_model, self.INPUT_DIM, self.ACTION_DIM, out_std=0.01, msg_dim=MSG_DIM
+            )
             self.models = nn.ModuleList([net0, net1])
             self._player_indices = (0, 1)
 
@@ -184,12 +193,12 @@ class TeamLSTMWrapper(nn.Module):
                 f"当前 critic0_model={critic0_model!r} != critic1_model={critic1_model!r}。"
                 "如果要分别使用两个 Critic，请把 share_teammate_critic 设为 False。"
             )
-        critic0 = build_recurrent_critic_model(critic0_model, self.INPUT_DIM)
+        critic0 = build_model(critic0_model, self.INPUT_DIM, 1, out_std=1.0, msg_dim=0)
         if share_critic and critic0_model == critic1_model:
             self.critics = nn.ModuleList([critic0])
             self._critic_indices = (0, 0)
         else:
-            critic1 = build_recurrent_critic_model(critic1_model, self.INPUT_DIM)
+            critic1 = build_model(critic1_model, self.INPUT_DIM, 1, out_std=1.0, msg_dim=0)
             self.critics = nn.ModuleList([critic0, critic1])
             self._critic_indices = (0, 1)
         self.reset()
@@ -197,26 +206,31 @@ class TeamLSTMWrapper(nn.Module):
     def dims(self) -> dict:
         return {"input": self.INPUT_DIM, "action": self.ACTION_DIM, "msg": MSG_DIM}
 
+    @staticmethod
+    def _state_pair(model, num_games: int, device=None):
+        if getattr(model, "STATEFUL", False):
+            return (
+                torch.zeros(1, num_games, model.HIDDEN, device=device),
+                torch.zeros(1, num_games, model.HIDDEN, device=device),
+            )
+        return None, None
+
     def initial_state(self, num_games: int, device=None):
         net0 = self.models[self._player_indices[0]]
         net1 = self.models[self._player_indices[1]]
         cnet0 = self.critics[self._critic_indices[0]]
         cnet1 = self.critics[self._critic_indices[1]]
-        h0 = torch.zeros(1, num_games, net0.HIDDEN, device=device)
-        c0 = torch.zeros(1, num_games, net0.HIDDEN, device=device)
-        h1 = torch.zeros(1, num_games, net1.HIDDEN, device=device)
-        c1 = torch.zeros(1, num_games, net1.HIDDEN, device=device)
-        ch0 = torch.zeros(1, num_games, cnet0.HIDDEN, device=device)
-        cc0 = torch.zeros(1, num_games, cnet0.HIDDEN, device=device)
-        ch1 = torch.zeros(1, num_games, cnet1.HIDDEN, device=device)
-        cc1 = torch.zeros(1, num_games, cnet1.HIDDEN, device=device)
+        h0, c0 = self._state_pair(net0, num_games, device)
+        h1, c1 = self._state_pair(net1, num_games, device)
+        ch0, cc0 = self._state_pair(cnet0, num_games, device)
+        ch1, cc1 = self._state_pair(cnet1, num_games, device)
         m0 = torch.zeros(num_games, MSG_DIM, device=device)
         m1 = torch.zeros(num_games, MSG_DIM, device=device)
         return (h0, c0, m0, h1, c1, m1, ch0, cc0, ch1, cc1)
 
     def zero_state(self, state):
         """返回形状相同的全零 state（TBPTT 非首段冷启动用）。"""
-        return tuple(torch.zeros_like(t) for t in state)
+        return tuple(torch.zeros_like(t) if t is not None else None for t in state)
 
     def advance_state(self, obs_seq, done_seq, state):
         """无梯度地重放一段观测，返回推进后的 state（TBPTT burn-in / 状态重建用）。"""
@@ -228,8 +242,11 @@ class TeamLSTMWrapper(nn.Module):
     def select_state(self, state, indices):
         """按局下标选出子 batch 的 state（BPTT 按局分 minibatch 用）。"""
         idx = indices if torch.is_tensor(indices) else torch.as_tensor(indices, dtype=torch.long)
-        idx = idx.to(state[0].device)
-        return tuple(t[:, idx] if t.dim() == 3 else t[idx] for t in state)
+        device = next(t.device for t in state if t is not None)
+        idx = idx.to(device)
+        return tuple(
+            None if t is None else (t[:, idx] if t.dim() == 3 else t[idx]) for t in state
+        )
 
     # ---------------- 前处理 ----------------
     def preprocess(self, obs_pair, device=None):
@@ -239,14 +256,17 @@ class TeamLSTMWrapper(nn.Module):
         return torch.as_tensor(obs_pair, dtype=torch.float32, device=device)
 
     def _reset_on_done(self, state, done, device):
-        """episode 结束时把该局的 Actor/Critic LSTM 状态和消息清零，和环境的自动重开同步。"""
+        """episode 结束时把该局的 Actor/Critic 状态和消息清零，和环境的自动重开同步。"""
         done_t = done if torch.is_tensor(done) else torch.as_tensor(done, dtype=torch.float32, device=device)
         keep = 1.0 - done_t.to(device=device, dtype=torch.float32).view(-1, 1)
         keep_h = keep.unsqueeze(0)
-        return tuple(t * (keep_h if t.dim() == 3 else keep) for t in state)
+        return tuple(
+            None if t is None else t * (keep_h if t.dim() == 3 else keep) for t in state
+        )
 
     def _forward(self, obs_pair, done, state):
-        obs = self.preprocess(obs_pair, device=state[0].device)
+        device = next(self.parameters()).device
+        obs = self.preprocess(obs_pair, device=device)
         h0, c0, m0, h1, c1, m1, ch0, cc0, ch1, cc1 = self._reset_on_done(state, done, obs.device)
         # 0 号看队友 1 号上一步的消息，1 号看 0 号上一步的消息
         x0 = torch.cat([obs[:, 0], m1], dim=-1)
@@ -255,14 +275,25 @@ class TeamLSTMWrapper(nn.Module):
         net1 = self.models[self._player_indices[1]]
         critic0 = self.critics[self._critic_indices[0]]
         critic1 = self.critics[self._critic_indices[1]]
-        logits0, msg0, (h0n, c0n) = net0(x0, (h0, c0))
-        logits1, msg1, (h1n, c1n) = net1(x1, (h1, c1))
-        value0, (ch0n, cc0n) = critic0(x0, (ch0, cc0))
-        value1, (ch1n, cc1n) = critic1(x1, (ch1, cc1))
+
+        def pair(h, c):
+            return None if h is None else (h, c)
+
+        def unpack(new_state):
+            return (None, None) if new_state is None else new_state
+
+        logits0, msg0, s0 = net0(x0, pair(h0, c0))
+        logits1, msg1, s1 = net1(x1, pair(h1, c1))
+        value0, _, cs0 = critic0(x0, pair(ch0, cc0))
+        value1, _, cs1 = critic1(x1, pair(ch1, cc1))
+        h0n, c0n = unpack(s0)
+        h1n, c1n = unpack(s1)
+        ch0n, cc0n = unpack(cs0)
+        ch1n, cc1n = unpack(cs1)
         return {
             "logits0": logits0,
             "logits1": logits1,
-            "value": 0.5 * (value0 + value1),  # 队友共享同一个队伍奖励，价值取两名队友 Critic 的平均
+            "value": 0.5 * (value0.flatten() + value1.flatten()),  # 队友共享队伍奖励，取两名 Critic 平均
             "state": (h0n, c0n, msg0, h1n, c1n, msg1, ch0n, cc0n, ch1n, cc1n),
         }
 

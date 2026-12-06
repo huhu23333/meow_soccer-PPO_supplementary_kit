@@ -19,6 +19,8 @@
       如需严格一致，需要把训练消息改成离散/符号消息或自定义导出。
     - 自定义模型、自定义包装器（以及改了 preprocess/postprocess/消息语义的包装器）
       需要自己实现转换；本文件的权重解码/编码格式可以复用。
+    - 跨模式的自动导出也有限制：普通 PPO 自动导出的是前馈 actor，BPTT 自动导出的是 LSTM actor；
+      其它组合（普通 PPO 选 LSTM、BPTT 选 MLP actor 等）训练支持，但需要自行实现导出。
 
 注意：torch 里保存的 state_dict 名称、模型结构必须与训练时一致；检查点必须来自
 training/ 下两个内置训练脚本保存的格式，否则会明确报错而不是猜。
@@ -112,8 +114,8 @@ def _ff_tensors(config: dict, state: dict) -> tuple[dict, list]:
     model_name = config.get("actor_model") or "mlp"
     if model_name not in FF_MODELS:
         _fail(
-            f"前馈 actor_model={model_name!r} 不在内置转换器支持列表 {sorted(FF_MODELS)} 中；"
-            "自定义模型需要自行实现转换（可复用本脚本的权重编码格式）。"
+            f"普通 PPO 自动导出目前只支持前馈 actor {sorted(FF_MODELS)}；"
+            f"当前 actor_model={model_name!r} 需要自行实现转换（可复用本脚本的权重编码格式）。"
         )
     idxs = sorted(
         int(k.split(".")[1])
@@ -147,10 +149,10 @@ def _lstm_player_tensors(state: dict, model_idx: int, prefix: str) -> dict:
         "cell.b_ih": "cell.linear_ih.bias",
         "cell.w_hh": "cell.linear_hh.weight",
         "cell.b_hh": "cell.linear_hh.bias",
-        "actor.w": "actor.weight",
-        "actor.b": "actor.bias",
-        "message.w": "message.weight",
-        "message.b": "message.bias",
+        "actor.w": "head.weight",
+        "actor.b": "head.bias",
+        "message.w": "msg_head.weight",
+        "message.b": "msg_head.bias",
     }
     tensors = {}
     for short, full in names.items():
@@ -189,10 +191,10 @@ def load_checkpoint(path: Path) -> tuple[str, dict, dict, dict]:
     fmt = ckpt.get("format_version")
     if fmt == 2 and any(k.startswith("pi.") for k in state):
         return "ff", config, state, models
-    if fmt == 2 and any(k.startswith("models.") for k in state):
+    if fmt == 3 and any(k.startswith("models.") for k in state):
         return "team_lstm", config, state, models
-    if fmt == 1 and any(k.startswith("models.") for k in state):
-        _fail("旧版 TBPTT 检查点（Critic 还在 Actor 内）已不兼容，请用新版训练器重新训练后再导出。")
+    if fmt in (1, 2) and any(k.startswith("models.") for k in state):
+        _fail("旧版 TBPTT 检查点（模型接口/ Critic 结构旧版）已不兼容，请用新版训练器重新训练后再导出。")
     _fail(
         "无法识别的检查点格式：只适配 ppo_soccer_ff.py（前馈 Wrapper）和 "
         "ppo_soccer_tbptt.py（TeamLSTMWrapper）保存的 .pt；自定义包装器需自行实现转换。"

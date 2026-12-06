@@ -9,6 +9,9 @@
 - 两个队友的 Actor 可以共用（config 里 player0_model == player1_model），也可以分别指定；
   Critic 已从 Actor 中拆出来：critic0_model / critic1_model 分别配置，
   share_teammate_critic 控制两个队友是否共用一个 Critic；value 取两名队友 Critic 的平均；
+- 模型走统一接口（training/models.py）：任意内置模型都可以当 Actor/Critic；
+  MLP/linear 是 state=None 的无状态网络，LSTM 的 h/c 由包装器显式传递，
+  状态/消息不配对时对应槽位为 None 或空消息；
 - 通信消息的实现在 training/wrapper.py 的 TeamLSTMWrapper 里，交给用户自行扩展。
 
 与训练器约定好的固定 BPTT 接口（改动消息语义时保持不变即可）：
@@ -18,13 +21,13 @@
     value(obs_pair, done, state) -> (G,)
     deterministic_action(obs_pair, done, state) -> (action, 新 state)
 其中 obs_pair 是 (G, 2, OBS_DIM)，action 是 (G, 2, 2)（move/kick），done 是 (G,)；
-消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
+无状态 Actor/Critic 的 h/c 槽位是 None；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
 
 实现说明：
 - BPTT 的 minibatch 按「局」划分，要求 num_games 能被 num_minibatches 整除；
 - 截断 TBPTT 的 sequence_length / burn_in 在 config 的「仅 TBPTT」分区里配置；
 - 每轮迭代的 global_step 按 2 * num_games 累加（与 config 里 total_timesteps 的口径一致）；
-- 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的 LSTM 状态和消息（环境重新开局，状态清零）；
+- 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的状态和消息（环境重新开局，状态清零）；
 - 目前消息只在训练/评测进程内部传递，还没有导出成 C++ player 之间的协议消息。
 """
 from __future__ import annotations
@@ -53,7 +56,7 @@ from ppo_soccer_ff import EVAL_TB_METRICS, SoccerVecEnv, resolve_path  # noqa: E
 from soccer_env import OBS_DIM  # noqa: E402
 from wrapper import TeamLSTMWrapper  # noqa: E402
 
-LSTM_CHECKPOINT_FORMAT = 2
+LSTM_CHECKPOINT_FORMAT = 3
 
 
 def validate_config(cfg: Config) -> None:
@@ -132,7 +135,7 @@ def load_checkpoint(path: Path) -> dict:
         raise SystemExit(
             f"检查点格式不匹配（{checkpoint.get('format_version')} != {LSTM_CHECKPOINT_FORMAT}）："
             "ppo_soccer_tbptt.py 只读自己保存的 *_lstm_iter*.pt；"
-            "旧版（Critic 还在 Actor 内）的 TBPTT 检查点格式已不兼容，需要重新训练；"
+            "旧版（Critic/模型接口旧结构）的 TBPTT 检查点已不兼容，需要重新训练；"
             "ppo_soccer_ff.py 的检查点请用另一个训练器。"
         )
     return checkpoint
@@ -308,7 +311,7 @@ def run(cfg: Config = CONFIG) -> None:
             optimizer.param_groups[0]["lr"] = frac * cfg.learning_rate
 
         # BPTT 的初始状态：上一轮 rollout 结束时的 state（rollout 在 no_grad 下跑，这里无需 detach 图）
-        initial_state = tuple(t.detach().clone() for t in next_state)
+        initial_state = tuple(None if t is None else t.detach().clone() for t in next_state)
 
         for step in range(num_steps):
             global_step += num_players
