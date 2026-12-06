@@ -14,8 +14,9 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from numbers import Integral
+from numbers import Integral, Real
 from pathlib import Path
 
 if __package__:
@@ -79,12 +80,16 @@ class Config:
     num_minibatches: int = 3
     update_epochs: int = 4
     norm_adv: bool = True
+    """每轮在整份 rollout 上一次性标准化策略优势，所有小批次和重叠序列复用。"""
     clip_coef: float = 0.1
     clip_vloss: bool = True
+    value_clip_coef: float = field(default=0.1, kw_only=True)
+    """价值更新的裁剪半径，单位与奖励相同，仅在 clip_vloss=True 时使用。"""
     ent_coef: float = 0.01
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     target_kl: float | None = None
+    """可选的每个 minibatch 平均近似 KL 上限，超过时放弃该批和本轮后续更新。"""
 
     # ---------------- 评测 ----------------
     eval_every_iters: int = 20
@@ -156,6 +161,8 @@ class Config:
     use_tbptt: bool = False
     """是否启用截断 TBPTT。False -> 整个 num_steps 一次反传；
     True -> 按 sequence_length 分段反传，每段之前用 burn_in 步（无梯度）重建循环状态。"""
+    refresh_recurrent_state: bool = field(default=True, kw_only=True)
+    """参数更新后从上轮采样起点无梯度重放，以刷新下轮开头沿用的循环状态及消息。"""
     sequence_length: int = 32
     """TBPTT 每段参与反传的步数（use_tbptt=True 时生效；要求 1 <= sequence_length <= num_steps）"""
     chunk_stride: int = 8
@@ -178,10 +185,21 @@ def validate_common_config(cfg: Config) -> None:
     else:
         from opponents import resolve_opponent
 
-    for name in ("num_games", "num_steps", "num_minibatches", "update_epochs", "threads"):
+    for name in ("num_games", "num_steps", "num_minibatches", "update_epochs", "threads", "total_timesteps"):
         value = getattr(cfg, name)
-        if not isinstance(value, Integral) or value <= 0:
+        if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
             raise SystemExit(f"{name} 必须是正整数")
+    for name in ("learning_rate", "gamma", "gae_lambda", "clip_coef", "value_clip_coef", "max_grad_norm",
+                 "ent_coef", "vf_coef", "target_kl"):
+        value = getattr(cfg, name)
+        if name == "target_kl" and value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+            raise SystemExit(f"{name} 必须是有限实数")
+        if name in ("gamma", "gae_lambda") and not 0 <= value <= 1:
+            raise SystemExit(f"{name} 必须在 [0, 1] 内")
+        if name in ("learning_rate", "clip_coef", "value_clip_coef", "max_grad_norm", "target_kl") and value < 0:
+            raise SystemExit(f"{name} 必须非负")
     resolve_reward(cfg.reward_fn)
     if cfg.save_every_iters < 0 or cfg.eval_every_iters < 0:
         raise SystemExit("save_every_iters 和 eval_every_iters 必须非负")

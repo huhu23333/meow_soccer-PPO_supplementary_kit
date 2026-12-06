@@ -22,6 +22,7 @@
     ├── reward.py            # 每步训练奖励的输入、默认公式及自定义函数注册表
     ├── opponents.py         # 35 个对手名的解析、外部 bot 进程驱动、协议实现
     ├── checkpoint_io.py     # 检查点与导出文件的原子写入
+    ├── ppo_core.py          # 两种训练器共用的 GAE、PPO 目标、KL 早停和梯度裁剪
     ├── ppo_soccer_ff.py     # 普通 PPO：每名球员独立前馈策略（无 BPTT）
     ├── ppo_soccer_tbptt.py  # 双队友整体 + 消息通信 + 可选截断 TBPTT
     └── export_player.py     # .pt -> 可提交的单文件 C++17 player.cpp
@@ -92,12 +93,24 @@ python kit/play.py player.cpp --preflight
 
 - **共用参数**：实验/seed、`num_games`、`threads`、对手列表与每对手局数、`reward_fn`、`reward_shaping`、
   `total_timesteps`、PPO 超参（`learning_rate`、`num_steps`、`gamma`、`gae_lambda`、
-  `num_minibatches`、`update_epochs`、`clip_coef` 等）、评测、日志、检查点；
+  `num_minibatches`、`update_epochs`、`clip_coef`、`value_clip_coef`、`target_kl` 等）、评测、日志、检查点；
 - **仅普通 PPO（`ppo_soccer_ff.py`）**：`actor_model`、`critic_model`（任意内置模型名）；
 - **仅 TBPTT（`ppo_soccer_tbptt.py`）**：`player0_model`、`player1_model`、
   `player0_msg_dim`、`player1_msg_dim`、`share_teammate_network`，`critic0_model`、`critic1_model`、
   `share_teammate_critic`（任意内置模型名），以及 `use_tbptt`、`sequence_length`、`chunk_stride`、
-  `initial_steps`、`burn_in`。
+  `initial_steps`、`burn_in`、`refresh_recurrent_state`。
+
+## PPO 更新
+
+前馈 PPO 每名球员产生一个样本，双队友 PPO 每局产生一个联合策略样本。两个训练器共用以下计算规则。
+
+- GAE 按每局的真实终止位置截断。在 rollout 结束且对局仍在进行时使用末状态的价值估计。价值目标使用原始优势加采样时的价值。
+- 开启 `norm_adv` 时，在整份 rollout 上用总体标准差标准化一次策略优势。打乱样本、改变 minibatch 大小或 TBPTT 分段都复用这组数值。单样本 rollout 使用原优势。
+- `clip_coef` 控制策略概率比。实现先根据优势符号在对数域选择裁剪边界，再计算策略目标，避免已经被裁剪的分支在反传中产生溢出。`clip_vloss=True` 时，Critic 使用独立的 `value_clip_coef`（默认 0.1），其单位与奖励相同。
+- `target_kl` 默认关闭。设定后，每个完整 minibatch 在 Adam 更新前检查采样动作的平均近似 KL。超限时丢弃这一批梯度并结束该 rollout 的优化，之前成功的更新保留。双队友模式使用两名球员的联合对数概率，重叠段按覆盖次数分摊。该阈值衡量检查时的策略漂移。
+- TensorBoard 的 `charts/optimizer_steps` 是本轮实际执行的 Adam 步数。`losses/approx_kl`、`losses/clipfrac`、策略、价值、熵和监督指标按已接受的样本数取平均。发生早停时，`losses/stop_kl` 单独记录触发停止的批次。优化目标或参数梯度出现非有限值时会报告错误，避免把坏梯度写入 Adam。
+
+整批优势标准化可对照 OpenAI Baselines 的 `baselines/ppo1/pposgd_simple.py`，裁剪价值损失可对照 `baselines/ppo2/model.py`（本次参考版本 `ea25b9e`）。按局重放循环策略的参照是 CleanRL 的 `cleanrl/ppo_atari_lstm.py`（`fe8d8a0`）。
 
 ## 对手
 
@@ -267,6 +280,7 @@ run(CONFIG, wrapper_factory=DistanceWrapper)
   - 有有限回看步数时，把分段长度限制在 `horizon + 1`，分段步长限制在不超过 horizon，
     burn-in 限制在不超过 horizon，开头密集分段关闭；
   - 存在循环状态或消息环时，保留用户配置的 `sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；
+- `refresh_recurrent_state=True` 时，有更新的循环策略在下一轮采样前，从刚完成的 rollout 起点状态出发，用新参数和原始观测无梯度重放这一段，沿用每局原有的 `done` 掩码。更早的历史由起点状态概括。可设为 `False` 节省这次重放。自定义有状态 wrapper 实现 `advance_state(obs_seq, done_seq, state)` 即可参与刷新。
 - `use_tbptt=False`：整个 `num_steps` 一次反传；
 - `use_tbptt=True`：按 `sequence_length` 长度、`chunk_stride` 步长分段反传，段间 state detach，
   训练器保存预热起点的采样状态。`burn_in=0` 时直接使用该段起点的采样状态；大于 0 时先用当前网络无梯度重放前 `burn_in` 步。

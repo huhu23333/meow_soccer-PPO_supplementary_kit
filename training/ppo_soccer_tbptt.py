@@ -20,6 +20,7 @@
     state = [状态张量, ...]  # 按各模型 STATE_SIZES 拼接，元素形状 (G, 宽度)
     act(obs_pair, done, state) -> {"action","logprob","entropy","value","state"}，可额外返回 policy_action
     evaluate(obs_seq, policy_action_seq, done_seq, state0) -> {"logprob","entropy","value"}，(T,G)
+    advance_state(obs_seq, done_seq, state0) -> 仅推进循环状态（分段预热或更新后重算时使用）
     value(obs_pair, done, state) -> (G,)
     deterministic_action(obs_pair, done, state) -> (action, 新 state)
 evaluate 可额外返回 supervised_losses，将各具名监督损失（标量或 (T,G)）与 PPO 按相同分段权重一起反传。
@@ -34,6 +35,7 @@ PPO 保存每局实际采样的 policy_action，保留其形状和类型；省�
   initial_steps 指定的开头步数按步长 1 启动分块；
 - 训练器读取 wrapper.bptt_horizon()：返回 0 时使用整段展平计算，返回有限值时收紧分段长度、步长、
   burn-in 与开头密集段，返回 None 时保留用户配置；
+- refresh_recurrent_state 开启时，更新后的策略在下一轮采样前从上轮保存的初态重放这一段观测和终止掩码；
 - 每个环境步的 global_step 增加 2 * num_games（与 config 里 total_timesteps 的口径一致）；
 - 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的状态和消息（环境重新开局，状态清零）；
 - 采样和评测都将包装器给出的两名队友的原始控制交给环境。
@@ -50,7 +52,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.utils.tensorboard import SummaryWriter
 
@@ -59,11 +60,12 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 if __package__:
-    from . import ppo_soccer_ff as _ff
+    from . import ppo_core, ppo_soccer_ff as _ff
     from .checkpoint_io import CHECKPOINT_FORMAT_VERSION, atomic_output, read_training_checkpoint, uses_builtin_inference
     from .config import CONFIG, Config, validate_common_config
     from .wrapper import TeamLSTMWrapper, supervised_loss_terms
 else:
+    import ppo_core
     import ppo_soccer_ff as _ff
     from checkpoint_io import CHECKPOINT_FORMAT_VERSION, atomic_output, read_training_checkpoint, uses_builtin_inference
     from config import CONFIG, Config, validate_common_config
@@ -346,10 +348,10 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
     # 原始观测留在 CPU。包装器负责特征计算和把模型输入放到训练设备。
     obs_buf = torch.empty((num_steps, *next_obs.shape), dtype=torch.int64, device="cpu")
     policy_action_buf = None
-    logprob_buf = torch.zeros((num_steps, num_games), device=device)
+    logprob_buf = None
     reward_buf = torch.zeros((num_steps, num_games), device=device)
     done_buf = torch.zeros((num_steps, num_games), device=device)
-    value_buf = torch.zeros((num_steps, num_games), device=device)
+    value_buf = None
     ep_returns = np.zeros(num_games, dtype=np.float64)
     ep_lengths = np.zeros(num_games, dtype=np.int64)
 
@@ -360,7 +362,17 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
     for start, end, _ in chunks:
         coverage[start:end] += 1
     # 权重沿局维广播，每个时间步在所有覆盖它的分段中合计贡献一次。
-    step_weights = torch.as_tensor(1.0 / coverage, dtype=torch.float32, device=device).unsqueeze(1)
+    step_weights = torch.as_tensor(1.0 / coverage, dtype=torch.float64, device=device).unsqueeze(1)
+
+    advance_state = getattr(wrapper, "advance_state", None)
+    if not callable(advance_state) and any(begin < start for start, _, begin in chunks):
+        raise ValueError("分段预热需要包装器实现 advance_state(obs_seq, done_seq, state)")
+    refresh_state = (
+        cfg.refresh_recurrent_state and bool(next_state) and start_iteration < num_iterations and cfg.learning_rate != 0
+    )
+    if refresh_state and not callable(advance_state):
+        print("[tbptt] 自定义包装器缺少 advance_state，后续 rollout 将沿用采样时的循环状态。", flush=True)
+        refresh_state = False
 
     start_time = time.time()
     sps_start_step = global_step
@@ -384,8 +396,12 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
             policy_action_buf = _ff.store_policy_action(
                 policy_action_buf, step, out.get("policy_action", action), num_steps, num_games, device
             )
-            logprob_buf[step] = out["logprob"]
-            value_buf[step] = out["value"]
+            logprob_buf = ppo_core.store_rollout_stat(
+                logprob_buf, step, out["logprob"], num_steps, num_games, device, "logprob"
+            )
+            value_buf = ppo_core.store_rollout_stat(
+                value_buf, step, out["value"], num_steps, num_games, device, "value"
+            )
 
             _, reward_all, done_all, _ = env.step(action)
             next_obs = env.obs
@@ -405,34 +421,22 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
             if done_mask.any() and avg_returns:
                 writer.add_scalar("charts/avg_episodic_return", float(np.mean(avg_returns)), global_step)
 
-        # bootstrap + GAE（每个“样本”是一局，奖励/价值都是队伍级）
         with torch.no_grad():
-            next_value = wrapper.value(next_obs, next_done, next_state).reshape(-1)
-            next_nonterminal = 1.0 - torch.as_tensor(next_done, dtype=torch.float32, device=device)
-            advantages = torch.zeros_like(reward_buf)
-            lastgaelam = 0
-            for t in reversed(range(num_steps)):
-                if t == num_steps - 1:
-                    nextnonterminal = next_nonterminal
-                    nextvalues = next_value
-                else:
-                    nextnonterminal = 1.0 - done_buf[t + 1]
-                    nextvalues = value_buf[t + 1]
-                delta = reward_buf[t] + cfg.gamma * nextvalues * nextnonterminal - value_buf[t]
-                advantages[t] = lastgaelam = (
-                    delta + cfg.gamma * cfg.gae_lambda * nextnonterminal * lastgaelam
-                )
-            returns = advantages + value_buf
+            next_value = wrapper.value(next_obs, next_done, next_state)
+            advantages, returns = ppo_core.compute_gae(
+                reward_buf, value_buf, done_buf, next_value,
+                torch.as_tensor(next_done, device=device), cfg.gamma, cfg.gae_lambda,
+            )
+            if cfg.norm_adv:
+                advantages = ppo_core.normalize_advantages(advantages)
 
         game_inds = np.arange(num_games)
-        samples_per_epoch = num_steps * num_games
-        stats = {
-            name: torch.zeros((), device=device)
-            for name in ("policy_loss", "value_loss", "entropy", "old_approx_kl", "approx_kl", "clipfrac")
-        }
-        for epoch in range(cfg.update_epochs):
+        stats = {}
+        optimizer_steps = 0
+        samples_updated = 0
+        stop_kl = None
+        for _ in range(cfg.update_epochs):
             np.random.shuffle(game_inds)
-            epoch_kl_sum = torch.zeros((), device=device)
             for start in range(0, num_games, games_per_minibatch):
                 game_ids = game_inds[start : start + games_per_minibatch]
                 mb_obs = obs_buf[:, game_ids]
@@ -443,60 +447,45 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
                 mb_returns = returns[:, mb_games]
                 mb_values = value_buf[:, mb_games]
                 mb_advantages = advantages[:, mb_games]
-                if cfg.norm_adv and mb_advantages.numel() > 1:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
+                sample_count = mb_advantages.numel()
+                mb_sums = {}
                 optimizer.zero_grad()
 
                 for chunk_start, chunk_end, begin in chunks:
                     chunk_state = wrapper.select_state(rollout_states[begin], mb_games)
                     if begin < chunk_start:
-                        chunk_state = wrapper.advance_state(
-                            mb_obs[begin:chunk_start], mb_dones[begin:chunk_start], chunk_state
-                        )
+                        with torch.no_grad():
+                            chunk_state = advance_state(
+                                mb_obs[begin:chunk_start], mb_dones[begin:chunk_start], chunk_state
+                            )
                     segment = slice(chunk_start, chunk_end)
                     out = wrapper.evaluate(mb_obs[segment], mb_policy_actions[segment], mb_dones[segment], chunk_state)
-                    weight = step_weights[segment]
-                    logratio = out["logprob"] - mb_logprobs[segment]
-                    ratio = logratio.exp()
-                    advantage = mb_advantages[segment]
-                    clipped_ratio = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
-                    pg_sum = (torch.maximum(-advantage * ratio, -advantage * clipped_ratio) * weight).sum()
+                    loss_sum, chunk_sums = ppo_core.ppo_loss_sums(
+                        out, mb_logprobs[segment], mb_advantages[segment], mb_values[segment], mb_returns[segment],
+                        cfg, weights=step_weights[segment], supervised_losses=supervised_loss_terms(out),
+                    )
+                    (loss_sum / sample_count).backward()
+                    ppo_core.accumulate_metrics(mb_sums, chunk_sums)
 
-                    newvalue = out["value"]
-                    target = mb_returns[segment]
-                    v_error = (newvalue - target).square()
-                    if cfg.clip_vloss:
-                        oldvalue = mb_values[segment]
-                        clipped_value = oldvalue + (newvalue - oldvalue).clamp(-cfg.clip_coef, cfg.clip_coef)
-                        v_error = torch.maximum(v_error, (clipped_value - target).square())
-                    v_sum = 0.5 * (v_error * weight).sum()
-                    ent_sum = (out["entropy"] * weight).sum()
-                    loss_sum = pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum
-                    for name, term in supervised_loss_terms(out).items():
-                        term_sum = (term * weight).sum()
-                        loss_sum = loss_sum + term_sum
-                        metric = f"supervised/{name}"
-                        stats[metric] = stats.get(metric, 0) + term_sum.detach()
-                    (loss_sum / mb_advantages.numel()).backward()
-
-                    with torch.no_grad():
-                        stats["policy_loss"] += pg_sum
-                        stats["value_loss"] += v_sum
-                        stats["entropy"] += ent_sum
-                        stats["old_approx_kl"] += (-logratio * weight).sum()
-                        epoch_kl_sum += ((logratio.expm1() - logratio) * weight).sum()
-                        stats["clipfrac"] += (((ratio - 1).abs() > cfg.clip_coef) * weight).sum()
-
-                nn.utils.clip_grad_norm_(wrapper.parameters(), cfg.max_grad_norm)
-                optimizer.step()
-
-            stats["approx_kl"] += epoch_kl_sum
-            if cfg.target_kl is not None and epoch_kl_sum.item() / samples_per_epoch > cfg.target_kl:
+                if not ppo_core.finish_minibatch(optimizer, wrapper.parameters(), mb_sums, sample_count, cfg):
+                    stop_kl = mb_sums["approx_kl"].item() / sample_count
+                    break
+                ppo_core.accumulate_metrics(stats, mb_sums)
+                optimizer_steps += 1
+                samples_updated += sample_count
+            if stop_kl is not None:
                 break
 
-        y_pred, y_true = value_buf.cpu().numpy(), returns.cpu().numpy()
-        var_y = np.var(y_true)
-        explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
+        if (
+            refresh_state
+            and iteration < num_iterations
+            and optimizer_steps
+            and not next_done.all()
+            and optimizer.param_groups[0]["lr"] != 0
+        ):
+            # 从本段采样前的记忆重放；中途换局的状态由同一组 done 掩码清零。
+            with torch.no_grad():
+                next_state = advance_state(obs_buf, done_buf, rollout_states[0])
 
         writer.add_scalar("charts/learning_rate", optimizer.param_groups[0]["lr"], global_step)
         writer.add_scalars(
@@ -504,10 +493,17 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
             {"global_step": global_step, "total_timesteps": cfg.total_timesteps},
             global_step,
         )
-        samples_updated = (epoch + 1) * samples_per_epoch
-        for name, total in stats.items():
-            writer.add_scalar(f"losses/{name}", total.item() / samples_updated, global_step)
-        writer.add_scalar("losses/explained_variance", explained_var, global_step)
+        writer.add_scalar("charts/optimizer_steps", optimizer_steps, global_step)
+        if stop_kl is not None:
+            writer.add_scalar("losses/stop_kl", stop_kl, global_step)
+        if samples_updated:
+            for name, total in stats.items():
+                writer.add_scalar(f"losses/{name}", total.item() / samples_updated, global_step)
+            y_pred, y_true = value_buf.cpu().numpy(), returns.cpu().numpy()
+            var_y = np.var(y_true, dtype=np.float64)
+            if var_y > 0:
+                explained_var = 1 - np.var(y_true - y_pred, dtype=np.float64) / var_y
+                writer.add_scalar("losses/explained_variance", explained_var, global_step)
         sps = int((global_step - sps_start_step) / (time.time() - start_time))
         print("SPS:", sps, flush=True)
         writer.add_scalar("charts/SPS", sps, global_step)

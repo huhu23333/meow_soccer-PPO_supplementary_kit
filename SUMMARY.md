@@ -16,6 +16,7 @@
 | 统一模型接口 | `training/models.py` | 所有模型统一为 `build_model(name, in_dim, out_dim, out_std, msg_dim)` + `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 列表声明跨步状态张量宽度，无状态模型为空列表，循环模型按需要填写任意数量 |
 | 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
 | Critic 独立配置 | `training/config.py` + `training/wrapper.py` | BPTT 的 Critic 从 Actor 中拆出，`critic0_model/critic1_model` 分别配置，`share_teammate_critic` 控制是否共用；value 取两个 Critic 平均 |
+| PPO 更新 | `training/ppo_core.py` | 共用 GAE、整轮优势标准化、独立策略与价值裁剪，以及按 minibatch 的 KL 早停。更新前检查损失与梯度，指标按成功更新的样本数汇总 |
 | 包装器抽象 | `training/wrapper.py` | `Wrapper` 与 `TeamLSTMWrapper` 约定前处理、后处理、reset 和输出键，可在 `supervised_losses` 中返回随 PPO 一起反传的具名监督项 |
 | 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in` 可配置；段间 state detach，从预热起点的采样状态无梯度重放；重叠段按覆盖次数分摊 loss 权重；开头若干步可逐起步分块 |
 | 35 个对手的统一配组 | `training/opponents.py` | `builtin_*`（4，内置）、`ep8_*`（16，`ep8_bots/`）、`ep13_*`（15，`ep13_bots/`）；自动解析、外部 bot 进程协议驱动 |
