@@ -14,10 +14,12 @@ class RewardTests(unittest.TestCase):
     def setUp(self):
         # 前两局正常推进，随后三局分别进球、僵局重开、终场自动换局。
         games = 5
-        obs = np.zeros((games, 2, 48), dtype=np.float32)
-        next_obs = np.zeros_like(obs)
-        obs[..., 26] = 0.5
-        next_obs[..., 26] = [[0.25, 0.5625], [0.75, 0.4375], [0.7, 0.2], [0.3, 0.8], [1, 0]]
+        obs = np.zeros((games, 2, 30), dtype=np.int64)
+        obs[..., 5] = 6000  # BX
+        obs[..., 9] = 3000  # 执行动作前与球相距 3000
+        next_obs = obs.copy()
+        next_distance = np.array([[1500, 3375], [4500, 2625], [4200, 1200], [1800, 4800], [6000, 0]])
+        next_obs[..., 9] = 6000 - next_distance
         kit_rewards = np.zeros((games, 4, 3), dtype=np.float32)
         kit_rewards[:, :2, 0] = np.array([0, 0, 1, 0, -1])[:, None]
         kit_rewards[:, :2, 1] = np.array([0.125, -0.125, 0, 0, 0])[:, None]
@@ -25,7 +27,7 @@ class RewardTests(unittest.TestCase):
         kit_rewards[0, 1, 2] = 1
         self.step = RewardStep(
             obs=obs, next_obs=next_obs,
-            actions=np.arange(games * 4, dtype=np.int32).reshape(games, 2, 2) % 9,
+            actions=np.arange(games * 10, dtype=np.int64).reshape(games, 2, 5),
             kit_rewards=kit_rewards, done=np.array([False, False, False, False, True]),
             # 非终局行保留此前的比分；仅最后一行能用来计算本局的终场输赢。
             score=np.array([[9, 0], [0, 7], [5, 1], [0, 6], [1, 3]], dtype=np.int32),

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import export_player
 import ppo_soccer_ff as ff
 import ppo_soccer_tbptt as tbptt
+from checkpoint_io import CHECKPOINT_FORMAT_VERSION
 from config import Config
 from opponents import BotProcess
 from wrapper import TeamLSTMWrapper, Wrapper
@@ -55,11 +56,11 @@ class PPORegressionTests(unittest.TestCase):
         env.env.set_opp(0, "", immediate=False)
         env.reset_episodes([11011], [0])
         for step in range(1, 1201):
-            _, reward, done, _ = env.step([[5, 0], [5, 0]])
+            _, reward, done, _ = env.step([[-40, 0, 0, 0, 0], [-40, 0, 0, 0, 0]])
             if step % 300 == 0:
                 np.testing.assert_array_equal(reward, [0, 0])
                 np.testing.assert_array_equal(done, [step == 1200] * 2)
-        env.step([[5, 0], [5, 0]])
+        env.step([[-40, 0, 0, 0, 0], [-40, 0, 0, 0, 0]])
         env.reset()
         _, ticks = env.env.state()
         self.assertEqual(ticks.tolist(), [0])
@@ -71,11 +72,11 @@ class PPORegressionTests(unittest.TestCase):
 
         model = ShiftedInput("linear", "linear", critic0_model="linear", critic1_model="linear",
                              msg0_dim=0, msg1_dim=0)
-        obs = torch.zeros(3, 2, 2, ff.OBS_DIM)
+        obs = torch.zeros(3, 2, 2, ff.RAW_DIM, dtype=torch.int64)
         done = torch.zeros(3, 2)
         with torch.no_grad():
             steps = [model.act(x, d, ()) for x, d in zip(obs, done)]
-            actions = torch.stack([s["action"] for s in steps])
+            actions = torch.stack([s["policy_action"] for s in steps])
             replay = model.evaluate(obs, actions, done, ())
         for name in ("logprob", "value"):
             torch.testing.assert_close(replay[name], torch.stack([s[name] for s in steps]))
@@ -119,13 +120,16 @@ class PPORegressionTests(unittest.TestCase):
 
     def test_deployed_messages_use_previous_sign_bits(self):
         model = TeamLSTMWrapper("lstm_small", "lstm_small", critic0_model="linear", critic1_model="linear")
-        obs = torch.ones(1, 2, ff.OBS_DIM)
+        obs = torch.zeros(1, 2, ff.RAW_DIM, dtype=torch.int64)
+        obs[..., 1] = 1200
+        obs[:, 1, 29] = 1
         initial = model.initial_state(1)
         with torch.no_grad():
-            _, continuous = model.deterministic_action(obs, [0], initial)
+            _, continuous = model.deterministic_action(obs, [0], initial, protocol_messages=False)
             first, transmitted = model.deterministic_action(obs, [0], initial, protocol_messages=True)
-            for raw, msg in zip(continuous[-2:], transmitted[-2:]):
-                torch.testing.assert_close(msg, torch.where(raw >= 0, 1.0, -1.0))
+            for idx, msg in enumerate(continuous[-2:]):
+                bits = ((msg >= 0).long() * (1 << torch.arange(8))).sum(-1)
+                torch.testing.assert_close(first[:, idx, 4], bits)
             reset, after_reset = model.deterministic_action(obs, [1], transmitted, protocol_messages=True)
             torch.testing.assert_close(reset, first)
             for state, other in zip(transmitted, after_reset):
@@ -135,7 +139,7 @@ class PPORegressionTests(unittest.TestCase):
         cfg = Config(eval_games=2)
         with patch.object(ff, "SoccerVecEnv") as constructor:
             env = constructor.return_value
-            env.obs = np.zeros((2, 2, ff.OBS_DIM), dtype=np.float32)
+            env.obs = np.zeros((2, 2, ff.RAW_DIM), dtype=np.int64)
             transitions = iter([([1, 0], [[2, 1], [0, 0]]), ([1, 1], [[0, 5], [1, 3]])])
 
             def step(action):
@@ -144,7 +148,7 @@ class PPORegressionTests(unittest.TestCase):
                 return None, None, np.repeat(done, 2), {}
 
             env.step.side_effect = step
-            metrics = ff.evaluate_games(cfg, "builtin_roles", lambda obs, done: np.zeros((2, 2, 2)))
+            metrics = ff.evaluate_games(cfg, "builtin_roles", lambda obs, done: np.zeros((2, 2, 5), dtype=np.int64))
         self.assertEqual((metrics["wins"], metrics["losses"]), (1, 1))
         self.assertEqual((metrics["goals_for"], metrics["goals_against"]), (3, 4))
         env.close.assert_called_once()
@@ -176,11 +180,12 @@ class PPORegressionTests(unittest.TestCase):
     def test_checkpoint_readers_only_accept_tensor_and_plain_data(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "policy.pt"
-            for loader, fmt, weight in [(ff.load_checkpoint, 2, "pi.0.weight"),
-                                        (tbptt.load_checkpoint, 3, "models.0.head.weight"),
-                                        (export_player.load_checkpoint, 2, "pi.0.weight")]:
+            for loader, kind, weight in [(ff.load_checkpoint, "ff", "pi.0.weight"),
+                                         (tbptt.load_checkpoint, "team_lstm", "models.0.head.weight"),
+                                         (export_player.load_checkpoint, "ff", "pi.0.weight")]:
                 with self.subTest(loader=loader.__module__):
-                    torch.save({"format_version": fmt, "agent": {weight: torch.ones(1)},
+                    torch.save({"format_version": CHECKPOINT_FORMAT_VERSION, "trainer": kind,
+                                "builtin_inference": True, "agent": {weight: torch.ones(1)},
                                 "extra": SimpleNamespace(note="unsupported object")}, path)
                     with self.assertRaisesRegex(SystemExit, "无法读取训练检查点"):
                         loader(path)
@@ -192,8 +197,9 @@ class PPORegressionTests(unittest.TestCase):
             out.write_text("previous export", encoding="utf-8")
             state = Wrapper("mlp_shallow", "linear").state_dict()
             state["pi.2.weight"] = state["pi.2.weight"][:, :-1]
-            torch.save({"format_version": 2, "config": {"actor_model": "mlp_shallow"}, "agent": state}, path)
-            with self.assertRaises(SystemExit):
+            torch.save({"format_version": CHECKPOINT_FORMAT_VERSION, "trainer": "ff", "builtin_inference": True,
+                        "config": {}, "models": {"actor": "mlp_shallow", "critic": "linear"}, "agent": state}, path)
+            with self.assertRaisesRegex(SystemExit, "维输入"):
                 export_player.convert(path, out)
             self.assertEqual(out.read_text(encoding="utf-8"), "previous export")
 

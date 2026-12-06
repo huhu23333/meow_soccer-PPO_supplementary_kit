@@ -38,7 +38,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from checkpoint_io import atomic_output, read_checkpoint  # noqa: E402
+from checkpoint_io import atomic_output, read_training_checkpoint  # noqa: E402
 from config import TRAIN  # noqa: E402
 
 if str(TRAIN) not in sys.path:
@@ -172,26 +172,10 @@ def _lstm_player_tensors(state: dict, model_idx: int, prefix: str) -> dict:
 
 def load_checkpoint(path: Path) -> tuple[str, dict, dict, dict]:
     """返回 (wrapper 类型, config, state_dict, models 元数据)。"""
-    ckpt = read_checkpoint(path)
-    config = ckpt.get("config")
-    models = ckpt.get("models")
-    state = ckpt["agent"]
-    if any(value is not None and not isinstance(value, dict) for value in (config, models)):
-        _fail("检查点的 config 和 models 字段应为字典。")
-    config, models = config or {}, models or {}
-    if not all(isinstance(k, str) for k in state):
-        _fail("检查点的 agent 字段应为按名称索引的 state_dict。")
-    fmt = ckpt.get("format_version")
-    if fmt == 2 and any(k.startswith("pi.") for k in state):
-        return "ff", config, state, models
-    if fmt == 3 and any(k.startswith("models.") for k in state):
-        return "team_lstm", config, state, models
-    if fmt in (1, 2) and any(k.startswith("models.") for k in state):
-        _fail("旧版 TBPTT 检查点（模型接口/ Critic 结构旧版）已不兼容，请用新版训练器重新训练后再导出。")
-    _fail(
-        "无法识别的检查点格式：只适配 ppo_soccer_ff.py（前馈 Wrapper）和 "
-        "ppo_soccer_tbptt.py（TeamLSTMWrapper）保存的 .pt；自定义包装器需自行实现转换。"
-    )
+    ckpt = read_training_checkpoint(path)
+    if not ckpt["builtin_inference"]:
+        _fail("该检查点使用自定义观测处理或动作协议映射，需要匹配其 wrapper 的 C++ 推理实现。")
+    return ckpt["trainer"], ckpt["config"], ckpt["agent"], ckpt["models"]
 
 
 # ---------------------------------------------------------------- C++ 代码生成
@@ -535,18 +519,17 @@ def convert(checkpoint: Path, out: Path, enc: str = "f16") -> None:
     wrapper, config, state, models = load_checkpoint(checkpoint)
 
     if wrapper == "ff":
-        actor = models.get("actor") or config.get("actor_model") or "mlp"
+        actor = models.get("actor")
         tensors, layers = _ff_tensors(actor, state)
         details = {"layers": layers}
         desc = f"前馈 Wrapper actor_model={actor}，层={layers}"
     else:
-        p0 = models.get("player0") or config.get("player0_model", "lstm")
-        p1 = models.get("player1") or config.get("player1_model", "lstm")
+        p0, p1 = models.get("player0"), models.get("player1")
         has_player1 = any(k.startswith("models.1.") for k in state)
-        share = models.get("share", config.get("share_teammate_network", not has_player1))
-        if not isinstance(share, bool) or (share and has_player1):
+        share = models.get("share")
+        if not isinstance(share, bool) or share == has_player1:
             _fail("检查点的 Actor 共享标记与 models.* 权重不一致。")
-        msg_dims = tuple(config.get(f"player{i}_msg_dim", MSG_DIM) for i in range(2))
+        msg_dims = tuple(config.get(f"player{i}_msg_dim") for i in range(2))
         if msg_dims != (MSG_DIM, MSG_DIM):
             _fail(f"循环导出只支持两名球员均为 {MSG_DIM} 维的符号消息，当前维度为 {msg_dims}。")
         if not isinstance(p0, str) or not isinstance(p1, str) or p0 not in LSTM_MODELS or p1 not in LSTM_MODELS:

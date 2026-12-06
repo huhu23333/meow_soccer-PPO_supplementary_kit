@@ -18,12 +18,13 @@
 
 与训练器约定好的固定 BPTT 接口（改动消息语义时保持不变即可）：
     state = [状态张量, ...]  # 按各模型 STATE_SIZES 拼接，元素形状 (G, 宽度)
-    act(obs_pair, done, state) -> {"action","logprob","entropy","value","state"}
-    evaluate(obs_seq, action_seq, done_seq, state0) -> {"logprob","entropy","value"}，(T,G)
+    act(obs_pair, done, state) -> {"action","logprob","entropy","value","state"}，可额外返回 policy_action
+    evaluate(obs_seq, policy_action_seq, done_seq, state0) -> {"logprob","entropy","value"}，(T,G)
     value(obs_pair, done, state) -> (G,)
     deterministic_action(obs_pair, done, state) -> (action, 新 state)
 evaluate 可额外返回 supervised_losses，将各具名监督损失（标量或 (T,G)）与 PPO 按相同分段权重一起反传。
-其中 obs_pair 是 (G, 2, OBS_DIM)，action 是 (G, 2, 2)（move/kick），done 是 (G,)；
+obs_pair 是官方原始 int64 观测 (G,2,30)，action 是 (G,2,5) 的整数控制 AX、AY、KX、KY、MSG，done 是 (G,)。
+PPO 保存每局实际采样的 policy_action，保留其形状和类型；省略该键时使用 action。
 状态列表长度由各模型 STATE_SIZES 和非零消息槽位决定；消息的具体形式（隐向量、离散符号、env msg 通道等）由包装器决定。
 
 实现说明：
@@ -35,7 +36,7 @@ evaluate 可额外返回 supervised_losses，将各具名监督损失（标量�
   burn-in 与开头密集段，返回 None 时保留用户配置；
 - 每个环境步的 global_step 增加 2 * num_games（与 config 里 total_timesteps 的口径一致）；
 - 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的状态和消息（环境重新开局，状态清零）；
-- 两个可导出的 LSTM Actor 均使用 8 维消息时，确定性评测按 C++ 选手的一字节符号消息回传。
+- 采样和评测都将包装器给出的两名队友的原始控制交给环境。
 """
 from __future__ import annotations
 
@@ -59,18 +60,15 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 if __package__:
     from . import ppo_soccer_ff as _ff
-    from .checkpoint_io import atomic_output, read_checkpoint
+    from .checkpoint_io import CHECKPOINT_FORMAT_VERSION, atomic_output, read_training_checkpoint, uses_builtin_inference
     from .config import CONFIG, Config, validate_common_config
-    from .models import MSG_DIM
     from .wrapper import TeamLSTMWrapper, supervised_loss_terms
 else:
     import ppo_soccer_ff as _ff
-    from checkpoint_io import atomic_output, read_checkpoint
+    from checkpoint_io import CHECKPOINT_FORMAT_VERSION, atomic_output, read_training_checkpoint, uses_builtin_inference
     from config import CONFIG, Config, validate_common_config
-    from models import MSG_DIM
     from wrapper import TeamLSTMWrapper, supervised_loss_terms
 
-OBS_DIM = _ff.OBS_DIM
 EVAL_TB_METRICS = _ff.EVAL_TB_METRICS
 SoccerVecEnv = _ff.SoccerVecEnv
 evaluate_games = _ff.evaluate_games
@@ -78,7 +76,7 @@ remaining_iterations = _ff.remaining_iterations
 resolve_path = _ff.resolve_path
 seed_training = _ff.seed_training
 
-LSTM_CHECKPOINT_FORMAT = 3
+_BUILTIN_TEAM_WRAPPER = TeamLSTMWrapper
 
 
 def validate_config(cfg: Config) -> None:
@@ -148,7 +146,11 @@ def save_checkpoint(
     avg_returns: deque,
 ) -> None:
     checkpoint = {
-        "format_version": LSTM_CHECKPOINT_FORMAT,
+        "format_version": CHECKPOINT_FORMAT_VERSION,
+        "trainer": "team_lstm",
+        "builtin_inference": bool(getattr(wrapper, "protocol_messages", False)) and uses_builtin_inference(
+            wrapper, _BUILTIN_TEAM_WRAPPER, "_forward", "_message_bytes", "_received_state", "deterministic_action"
+        ),
         "config": asdict(cfg),
         "models": {
             "player0": cfg.player0_model,
@@ -170,15 +172,7 @@ def save_checkpoint(
 
 
 def load_checkpoint(path: Path) -> dict:
-    checkpoint = read_checkpoint(path)
-    if checkpoint.get("format_version") != LSTM_CHECKPOINT_FORMAT:
-        raise SystemExit(
-            f"检查点格式不匹配（{checkpoint.get('format_version')} != {LSTM_CHECKPOINT_FORMAT}）："
-            "ppo_soccer_tbptt.py 只读自己保存的 *_lstm_iter*.pt；"
-            "旧版（Critic/模型接口旧结构）的 TBPTT 检查点已不兼容，需要重新训练；"
-            "ppo_soccer_ff.py 的检查点请用另一个训练器。"
-        )
-    return checkpoint
+    return read_training_checkpoint(path, "team_lstm")
 
 
 @torch.no_grad()
@@ -186,18 +180,11 @@ def _evaluate_opponent(
     wrapper: TeamLSTMWrapper, cfg: Config, device: torch.device, opponent: str
 ) -> dict:
     """用固定种子与指定对手打 cfg.eval_games 局，两名队友按确定性动作行动。"""
-    protocol_options = {}
-    if cfg.player0_msg_dim == cfg.player1_msg_dim == MSG_DIM and {cfg.player0_model, cfg.player1_model} <= {
-        "lstm", "lstm_small"
-    }:
-        protocol_options["protocol_messages"] = True
 
     def choose_action(obs_pair, done):
         nonlocal state
-        action, state = wrapper.deterministic_action(
-            obs_pair, done, state, device=device, **protocol_options
-        )
-        return action.cpu().numpy()
+        action, state = wrapper.deterministic_action(obs_pair, done, state, device=device)
+        return action
 
     was_training = wrapper.training
     wrapper.eval()
@@ -356,9 +343,9 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
     next_done = np.zeros(num_games, dtype=np.float32)
     next_state = wrapper.initial_state(num_games, device)
 
-    # 只按局存观测/动作；两名队友的序列在包装器里作为整体重放（BPTT）
-    obs_buf = torch.zeros((num_steps, num_games, 2, OBS_DIM), device=device)
-    action_buf = torch.zeros((num_steps, num_games, 2, 2), dtype=torch.long, device=device)
+    # 原始观测留在 CPU。包装器负责特征计算和把模型输入放到训练设备。
+    obs_buf = torch.empty((num_steps, *next_obs.shape), dtype=torch.int64, device="cpu")
+    policy_action_buf = None
     logprob_buf = torch.zeros((num_steps, num_games), device=device)
     reward_buf = torch.zeros((num_steps, num_games), device=device)
     done_buf = torch.zeros((num_steps, num_games), device=device)
@@ -388,17 +375,19 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
             if step in replay_starts:
                 rollout_states[step] = tuple(t.detach().clone() for t in next_state)
             global_step += num_players
-            obs_buf[step] = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
+            obs_buf[step] = torch.as_tensor(next_obs, device="cpu")
             done_buf[step] = torch.as_tensor(next_done, dtype=torch.float32, device=device)
             with torch.no_grad():
                 out = wrapper.act(next_obs, next_done, next_state)
-                action, logprob, value = out["action"], out["logprob"], out["value"]
                 next_state = out["state"]
-            action_buf[step] = action
-            logprob_buf[step] = logprob
-            value_buf[step] = value
+            action = out["action"]
+            policy_action_buf = _ff.store_policy_action(
+                policy_action_buf, step, out.get("policy_action", action), num_steps, num_games, device
+            )
+            logprob_buf[step] = out["logprob"]
+            value_buf[step] = out["value"]
 
-            _, reward_all, done_all, _ = env.step(action.reshape(-1, 2).cpu().numpy())
+            _, reward_all, done_all, _ = env.step(action)
             next_obs = env.obs
             next_done = done_all.reshape(num_games, 2)[:, 0].astype(np.float32)
             reward = reward_all.reshape(num_games, 2).mean(axis=1)
@@ -445,9 +434,10 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
             np.random.shuffle(game_inds)
             epoch_kl_sum = torch.zeros((), device=device)
             for start in range(0, num_games, games_per_minibatch):
-                mb_games = torch.as_tensor(game_inds[start : start + games_per_minibatch], device=device)
-                mb_obs = obs_buf[:, mb_games]
-                mb_actions = action_buf[:, mb_games]
+                game_ids = game_inds[start : start + games_per_minibatch]
+                mb_obs = obs_buf[:, game_ids]
+                mb_games = torch.as_tensor(game_ids, device=device)
+                mb_policy_actions = policy_action_buf[:, mb_games]
                 mb_dones = done_buf[:, mb_games]
                 mb_logprobs = logprob_buf[:, mb_games]
                 mb_returns = returns[:, mb_games]
@@ -464,7 +454,7 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
                             mb_obs[begin:chunk_start], mb_dones[begin:chunk_start], chunk_state
                         )
                     segment = slice(chunk_start, chunk_end)
-                    out = wrapper.evaluate(mb_obs[segment], mb_actions[segment], mb_dones[segment], chunk_state)
+                    out = wrapper.evaluate(mb_obs[segment], mb_policy_actions[segment], mb_dones[segment], chunk_state)
                     weight = step_weights[segment]
                     logratio = out["logprob"] - mb_logprobs[segment]
                     ratio = logratio.exp()

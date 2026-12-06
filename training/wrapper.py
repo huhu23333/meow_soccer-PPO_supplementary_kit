@@ -1,36 +1,28 @@
-"""模型包装器 Wrapper：前处理 -> Actor/Critic -> 后处理，以及和环境同步的 reset。
+"""足球策略包装器：官方原始视角 -> 模型输入 -> 策略样本 -> 原始控制。
 
-当前实现对应既有训练流程：
-    前处理：环境自带的 48 维特征直接转成 tensor；
-    模型：Actor 输出 58 个 logit（移动 9 + 踢球 49），Critic 输出 1 个价值；
-    后处理：把 58 个 logit 拆成两个 Categorical 分别采样/算 logprob/熵。
-
-模型输入/输出维度由本包装器声明（训练器据此自动构造模型，不在 config 里配置）：
-    INPUT_DIM      = 48
-    ACTOR_OUT_DIM  = 58
-    CRITIC_OUT_DIM = 1
-
-训练器与包装器约定的固定输出（act / evaluate 返回的 dict，游戏语义可自定义，但键固定）：
-    "action"  (num_envs, 2) int64  —— 训练环境 step 直接使用的动作
-    "logprob" (num_envs,)          —— PPO 旧策略 log 概率
-    "entropy" (num_envs,)          —— PPO 熵
-    "value"   (num_envs,)          —— 状态价值
-evaluate 还可返回 supervised_losses：名称到逐样本损失的映射，供训练器加权并反传。
-若需要维护辅助历史状态，可在 preprocess/postprocess 里更新，并在 reset() 里清空。
+每席原始观测是 30 个 int64，控制是五个整数 AX AY KX KY MSG。默认特征转换复用
+官方 48 维 nnfeat；Actor 的前 9+49 个 logit 分别控制移动和踢球。act 返回 action
+（交给环境）和 policy_action（原精度的策略样本，交给 evaluate 重算概率）。
+policy_step、decode_action 可覆盖以定义新的动作空间，preprocess 可覆盖以使用自己的特征。
+两个训练器还读取 logprob、entropy、value，evaluate 可返回具名逐样本 supervised_losses。
 """
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Mapping
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.distributions.categorical import Categorical
 
 if __package__:
+    from . import kit_features
     from .config import TRAIN
     from .models import MSG_DIM, build_model
 else:
+    import kit_features
     from config import TRAIN
     from models import MSG_DIM, build_model
 
@@ -70,38 +62,113 @@ def supervised_loss_terms(output: Mapping) -> dict[str, torch.Tensor]:
     return terms
 
 
-def _greedy_move_kick(logits):
-    move = logits[:, :N_MOVE].argmax(dim=1)
-    kick = logits[:, N_MOVE : N_MOVE + N_KICK].argmax(dim=1)
-    return torch.stack((move, kick), dim=-1)
+def _direction(degrees, power):
+    """对应 nnf::decode 的 std::lround，半整数向远离零的方向舍入。"""
+    def lround(x):
+        return math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
+
+    angle = degrees * math.pi / 180.0
+    return lround(power * math.cos(angle)), lround(power * math.sin(angle))
 
 
-class _SupervisedWrapper(nn.Module):
+class _PolicyWrapper(nn.Module):
+    def __init__(self):
+        super().__init__()
+        moves = [(0, 0)] + [_direction(i * 45, 40) for i in range(N_MOVE - 1)]
+        kicks = [(0, 0)] + [_direction((i % 24) * 15, 800 if i < 24 else 400) for i in range(N_KICK - 1)]
+        self.register_buffer("_move_vectors", torch.tensor(moves, dtype=torch.long), persistent=False)
+        self.register_buffer("_kick_vectors", torch.tensor(kicks, dtype=torch.long), persistent=False)
+
+    def preprocess(self, raw_obs, device=None):
+        """将每席 30 维原始观测转换成官方 48 维浮点特征。可与 INPUT_DIM 一起覆盖。"""
+        if device is None:
+            device = self._move_vectors.device
+        return kit_features.kit_features(raw_obs, device)
+
+    def _model_input(self, raw_obs, device=None):
+        # 用户预处理可原地修改；同帧的解码、监督及环境回放仍读取原始整数。
+        if getattr(self.preprocess, "__func__", None) is not _PolicyWrapper.preprocess:
+            raw_obs = raw_obs.clone() if torch.is_tensor(raw_obs) else np.array(raw_obs, copy=True)
+        return self.preprocess(raw_obs, device)
+
+    def policy_step(self, actor_out, policy_action=None, *, deterministic=False):
+        """每席 Actor 原始输出 -> (策略样本, logprob, entropy)。三个模式共用相同的动作分组。
+
+        采样时 policy_action 为 None；确定性选择时 deterministic=True；回放时传入原样本。
+        actor_out 的前缀是 (B,) 或 (G,2)，两个统计量保留此前缀。策略样本可以为每席标量、
+        向量或多维张量，可使用连续分布。与 decode_action 一起覆盖可改变整个动作空间。
+        """
+        move_logits = actor_out[..., :N_MOVE]
+        kick_logits = actor_out[..., N_MOVE : N_MOVE + N_KICK]
+        move = Categorical(logits=move_logits)
+        kick = Categorical(logits=kick_logits)
+        if policy_action is None:
+            if deterministic:
+                policy_action = torch.stack((move_logits.argmax(-1), kick_logits.argmax(-1)), dim=-1)
+            else:
+                policy_action = torch.stack((move.sample(), kick.sample()), dim=-1)
+        mv, kk = policy_action.unbind(-1)
+        return policy_action, move.log_prob(mv) + kick.log_prob(kk), move.entropy() + kick.entropy()
+
+    def decode_action(self, policy_action, raw_obs, *, message=None):
+        """映射每席策略样本到 AX AY KX KY MSG 的整数张量，采样和贪心共用。
+
+        raw_obs 是同设备的原始 30 维观测。默认翻译移动/踢球索引，message 是队伍包装器
+        提供的每席待发字节，缺省为零。旧 postprocess 直接给出的五个整数也可原样提交。
+        自定义控制、连续样本或通信可在此自行映射。
+        """
+        prefix = raw_obs.shape[:-1]
+        if policy_action.shape == (*prefix, 5):
+            return policy_action
+        if (policy_action.shape != (*prefix, 2) or policy_action.dtype == torch.bool
+                or policy_action.is_floating_point() or policy_action.is_complex()):
+            raise ValueError("默认动作解码需要每席两个整数索引；自定义样本请覆盖 decode_action")
+        mv, kk = policy_action.long().unbind(-1)
+        mv = torch.where((mv >= 0) & (mv < N_MOVE), mv, 0)
+        kk = torch.where((kk >= 0) & (kk < N_KICK), kk, 0)
+        msg = torch.zeros_like(mv) if message is None else message
+        return torch.cat((self._move_vectors[mv], self._kick_vectors[kk], msg.unsqueeze(-1)), dim=-1)
+
+    def _environment_action(self, out, raw_obs, message=None):
+        # 兼容已区分环境控制和策略样本的自定义 postprocess。
+        sample = torch.as_tensor(out.get("policy_action", out["action"]), device=self._move_vectors.device)
+        obs = torch.as_tensor(raw_obs, device=sample.device)
+        controls = out["action"] if "policy_action" in out else self.decode_action(sample, obs, message=message)
+        controls = torch.as_tensor(controls, device=sample.device)
+        if controls.shape != (*obs.shape[:-1], 5):
+            raise ValueError(f"原始控制需要形状 {(*obs.shape[:-1], 5)}，收到 {tuple(controls.shape)}")
+        if controls.dtype == torch.bool or controls.is_floating_point() or controls.is_complex():
+            raise TypeError("原始控制 AX AY KX KY MSG 必须是整数")
+        out["policy_action"] = sample
+        out["action"] = controls.long()
+        return out
+
     def supervised_losses(self, obs, action, actor_out, value) -> dict[str, torch.Tensor]:
         """在子类覆盖此方法，从原始观测和回放动作构造标签，返回各项逐样本损失。
 
         仅 evaluate 调用。输入均在模型设备上，actor_out 和 value 来自本次前向，保留梯度。
-        普通 PPO 的四个形状为 (B,OBS)、(B,2)、(B,D)、(B,)；双队友为 (G,2,OBS)、
-        (G,2,2)、(G,2,D)、(G,)，逐局返回一项。无跨步依赖时 G 包含展平的所有时间步。
+        obs 为 (B,30) 或 (G,2,30) 的原始整数观测。action 保留策略样本的形状和精度，
+        默认为 (B,2) 或 (G,2,2)。actor_out 为 (B,D) 或 (G,2,D)，value 为 (B,) 或 (G,)。
+        双队友逐局返回一项；无跨步依赖时 G 包含展平的所有时间步。
         D 包含动作 logit 和用户追加的输出。启用钩子后，双队友包装器从 _forward 返回的
         logits0、logits1 合成 actor_out；默认路径直接将 _forward 结果交给 postprocess。
         返回字典的值为标量或形状 (B,)/(G,) 的浮点张量。
         同一批内可让缺少标签的样本贡献零。双队友循环重放时，某一步整批省略的项自动补零，
         保留该步在训练分母中的样本数。例如普通 PPO 追加一维预测后，可返回
-        {"ball_x": (actor_out[:, N_MOVE + N_KICK] - obs[:, 20]).square()}。
+        {"ball_x": (actor_out[:, N_MOVE + N_KICK] - (obs[:, 5] - 6000) / 6000).square()}。
         """
         return {}
 
     def _has_supervised_hook(self):
         # 实例上单独安装的可调用对象也应启用钩子。
-        return getattr(self.supervised_losses, "__func__", None) is not _SupervisedWrapper.supervised_losses
+        return getattr(self.supervised_losses, "__func__", None) is not _PolicyWrapper.supervised_losses
 
     def _supervised_terms(self, output, obs, action, actor_out):
-        losses = self.supervised_losses(obs, action, actor_out, output["value"])
+        losses = self.supervised_losses(obs.to(actor_out.device), action, actor_out, output["value"])
         return supervised_loss_terms({"logprob": output["logprob"], "supervised_losses": losses})
 
 
-class Wrapper(_SupervisedWrapper):
+class Wrapper(_PolicyWrapper):
     # 包装器声明的模型输入/输出维度；模型构造时据此自动建立输入头 / 输出头
     INPUT_DIM = OBS_DIM
     ACTOR_OUT_DIM = N_MOVE + N_KICK
@@ -126,44 +193,24 @@ class Wrapper(_SupervisedWrapper):
             "critic_out": self.CRITIC_OUT_DIM,
         }
 
-    # ---------------- 前处理 ----------------
-    def preprocess(self, obs, device=None):
-        """obs（numpy 或 tensor）-> 模型输入 tensor。当前直接转 float32；可在此拼更多特征/维护历史。"""
-        if device is None:
-            device = next(self.parameters()).device
-        return torch.as_tensor(obs, dtype=torch.float32, device=device)
-
-    # ---------------- 后处理 ----------------
-    def postprocess(self, actor_out, action=None):
-        """模型原始输出 -> 固定键 dict。当前实现：58 个 logit 拆成移动/踢球两个 Categorical。"""
-        move_probs = Categorical(logits=actor_out[:, :N_MOVE])
-        kick_probs = Categorical(logits=actor_out[:, N_MOVE : N_MOVE + N_KICK])
-        if action is None:
-            action = torch.stack([move_probs.sample(), kick_probs.sample()], dim=-1)
-        move, kick = action[..., 0].long(), action[..., 1].long()
-        return {
-            "action": action,
-            "logprob": move_probs.log_prob(move) + kick_probs.log_prob(kick),
-            "entropy": move_probs.entropy() + kick_probs.entropy(),
-        }
+    def postprocess(self, actor_out, action=None, *, deterministic=False):
+        """封装 policy_step 的样本和统计量；手工实现此方法时，贪心评测会传 deterministic=True。"""
+        sample, logprob, entropy = self.policy_step(actor_out, action, deterministic=deterministic)
+        return {"action": sample, "logprob": logprob, "entropy": entropy}
 
     # ---------------- 训练器接口 ----------------
     def act(self, obs, device=None):
-        """采样动作，返回 action/logprob/entropy/value。"""
-        x = self.preprocess(obs, device)
+        """采样并返回原始控制 action、回放样本 policy_action 及 PPO 统计量。"""
+        x = self._model_input(obs, device)
         actor_out, _, _ = self.pi(x, [])
         out = self.postprocess(actor_out)
         out["value"] = self.vf(x, [])[0].flatten()
-        return out
+        return self._environment_action(out, obs)
 
     def evaluate(self, obs, action, device=None):
         """对回放动作计算 logprob/entropy/value 及可选监督损失，每项形状为 (B,)。"""
         with_supervision = self._has_supervised_hook()
-        if with_supervision:
-            # 原始观测作为标签来源，允许自定义预处理原地变换输入。
-            raw_obs = torch.as_tensor(obs, device=next(self.parameters()).device if device is None else device)
-            obs = raw_obs.clone()
-        x = self.preprocess(obs, device)
+        x = self._model_input(obs, device)
         actor_out, _, _ = self.pi(x, [])
         if with_supervision:
             raw_action = torch.as_tensor(action, device=actor_out.device)
@@ -172,20 +219,20 @@ class Wrapper(_SupervisedWrapper):
         out = self.postprocess(actor_out, action)
         out["value"] = self.vf(x, [])[0].flatten()
         if with_supervision:
-            terms = self._supervised_terms(out, raw_obs, raw_action, raw_actor)
+            terms = self._supervised_terms(out, torch.as_tensor(obs), raw_action, raw_actor)
             if terms:
                 out["supervised_losses"] = terms
         return out
 
     def value(self, obs, device=None):
-        x = self.preprocess(obs, device)
+        x = self._model_input(obs, device)
         return self.vf(x, [])[0].flatten()
 
     def greedy_action(self, obs, device=None):
-        """确定性动作（评测用）：对移动、踢球 logit 分别取 argmax。"""
-        x = self.preprocess(obs, device)
+        """用与采样相同的策略分组及控制解码，返回确定性的五整数动作。"""
+        x = self._model_input(obs, device)
         logits = self.pi(x, [])[0]
-        return _greedy_move_kick(logits)
+        return self._environment_action(self.postprocess(logits, deterministic=True), obs)["action"]
 
     # ---------------- 与环境同步的 reset ----------------
     def reset(self):
@@ -193,7 +240,7 @@ class Wrapper(_SupervisedWrapper):
         return None
 
 
-class TeamLSTMWrapper(_SupervisedWrapper):
+class TeamLSTMWrapper(_PolicyWrapper):
     """两名队友作为一个整体训练的 LSTM 策略包装器（供 ppo_soccer_tbptt.py 使用）。
 
     训练器按两名队友的整体联合策略处理：两名队友的输入、循环状态、动作和互相传递的消息
@@ -211,14 +258,14 @@ class TeamLSTMWrapper(_SupervisedWrapper):
         bptt_horizon() 返回最大回看步数；有循环状态或消息环时返回 None。
         initial_state(G, device) -> 与该列表长度一致的零张量列表
         act(obs_pair, done, state)：
-            obs_pair (G, 2, OBS_DIM)，done (G,) 标记该局是否刚结束（先清零该局状态），
-            返回 {"action": (G,2,2) int64, "logprob": (G,), "entropy": (G,),
-                  "value": (G,), "state": 新 state}
+            obs_pair (G,2,30) 是各席原始观测；done (G,) 标记新局。
+            action (G,2,5) 是环境执行的原始控制，policy_action 是每席的回放样本；
+            logprob、entropy 和 value 均为 (G,)，state 是下一帧状态。
         evaluate(obs_seq, action_seq, done_seq, state0)：
-            obs_seq (T,G,2,OBS_DIM)、action_seq (T,G,2,2)、done_seq (T,G)，
+            obs_seq (T,G,2,30)、action_seq 是按时间堆叠的 policy_action、done_seq (T,G)，
             重放整段序列（BPTT），返回逐局 logprob、entropy、value 及可选的具名监督损失，形状均为 (T,G)
         value(obs_pair, done, state) -> (G,) 价值
-        deterministic_action(obs_pair, done, state) -> (action, 新 state)，评测用 argmax
+        deterministic_action(obs_pair, done, state) -> (五整数控制, 新 state)，按策略钩子确定性选择
 
     循环单元是手写单步门控（只有线性层，不含内置 LSTM/RNN）；跨步状态张量全部按列表传入传出，
     时间步之间的状态传递、消息传递和 episode 重置都由本包装器完成。
@@ -235,6 +282,7 @@ class TeamLSTMWrapper(_SupervisedWrapper):
     preprocess / postprocess / _forward 和 state 形式即可，训练器依赖的固定契约不变。
     """
 
+    INPUT_DIM = OBS_DIM
     ACTION_DIM = N_MOVE + N_KICK
     OUTPUT_KEYS = ("action", "logprob", "entropy", "value")
 
@@ -263,8 +311,9 @@ class TeamLSTMWrapper(_SupervisedWrapper):
                 "共享 Actor 要求 msg0_dim == msg1_dim，当前 "
                 f"msg0_dim={msg0_dim}, msg1_dim={msg1_dim}；请改为分别建网络或统一消息维度。"
             )
-        in0 = OBS_DIM + msg1_dim
-        in1 = OBS_DIM + msg0_dim
+        in0 = self.INPUT_DIM + msg1_dim
+        in1 = self.INPUT_DIM + msg0_dim
+        self.protocol_messages = msg0_dim == msg1_dim == MSG_DIM and {player0_model, player1_model} <= {"lstm", "lstm_small"}
         net0 = build_model(player0_model, in0, self.ACTION_DIM, out_std=0.01, msg_dim=msg0_dim)
         if share_network and player0_model == player1_model:
             # 同一个网络实例：两名队友共享权重，但各自维护状态/消息
@@ -298,6 +347,7 @@ class TeamLSTMWrapper(_SupervisedWrapper):
 
         self._msg0_dim = msg0_dim
         self._msg1_dim = msg1_dim
+        self.register_buffer("_message_shifts", torch.arange(MSG_DIM), persistent=False)
         net1 = self.models[self._player_indices[1]]
         cnet0 = self.critics[self._critic_indices[0]]
         cnet1 = self.critics[self._critic_indices[1]]
@@ -396,13 +446,6 @@ class TeamLSTMWrapper(_SupervisedWrapper):
         idx = idx.to(state[0].device)
         return tuple(t[idx] for t in state)
 
-    # ---------------- 前处理 ----------------
-    def preprocess(self, obs_pair, device=None):
-        """obs_pair（numpy 或 tensor，(G,2,OBS_DIM)）-> float32 tensor。"""
-        if device is None:
-            device = next(self.parameters()).device
-        return torch.as_tensor(obs_pair, dtype=torch.float32, device=device)
-
     def _reset_on_done(self, state, done, device):
         """episode 结束时把该局的 Actor/Critic 状态和消息清零，和环境的自动重开同步。"""
         if not state:
@@ -413,7 +456,7 @@ class TeamLSTMWrapper(_SupervisedWrapper):
 
     def _forward(self, obs_pair, done, state):
         device = next(self.parameters()).device
-        obs = self.preprocess(obs_pair, device=device)
+        obs = self._model_input(obs_pair, device=device)
         state = self._reset_on_done(state, done, obs.device)
         i = 0
 
@@ -457,32 +500,36 @@ class TeamLSTMWrapper(_SupervisedWrapper):
         return {
             "logits0": logits0,
             "logits1": logits1,
+            "messages": (msg0, msg1),
             "value": 0.5 * (value0.flatten() + value1.flatten()),  # 队友共享队伍奖励，取两名 Critic 平均
             "state": new_state,
         }
 
     # ---------------- 后处理 ----------------
-    def postprocess(self, raw, action=None):
-        """把两个队友的 58 维 logit 拆成移动/踢球两个 Categorical；返回固定键。"""
-        move0 = Categorical(logits=raw["logits0"][:, :N_MOVE])
-        kick0 = Categorical(logits=raw["logits0"][:, N_MOVE : N_MOVE + N_KICK])
-        move1 = Categorical(logits=raw["logits1"][:, :N_MOVE])
-        kick1 = Categorical(logits=raw["logits1"][:, N_MOVE : N_MOVE + N_KICK])
-        if action is None:
-            action = torch.stack(
-                [
-                    torch.stack([move0.sample(), kick0.sample()], dim=-1),
-                    torch.stack([move1.sample(), kick1.sample()], dim=-1),
-                ],
-                dim=1,
-            )
-        move0_a, kick0_a = action[:, 0, 0].long(), action[:, 0, 1].long()
-        move1_a, kick1_a = action[:, 1, 0].long(), action[:, 1, 1].long()
-        return {
-            "action": action,
-            "logprob": move0.log_prob(move0_a) + kick0.log_prob(kick0_a) + move1.log_prob(move1_a) + kick1.log_prob(kick1_a),
-            "entropy": move0.entropy() + kick0.entropy() + move1.entropy() + kick1.entropy(),
-        }
+    def postprocess(self, raw, action=None, *, deterministic=False):
+        """每席采样、回放或确定性选择，累加同队两席的 logprob 和 entropy。"""
+        actor_out = torch.stack((raw["logits0"], raw["logits1"]), dim=1)
+        sample, logprob, entropy = self.policy_step(actor_out, action, deterministic=deterministic)
+        return {"action": sample, "logprob": logprob.sum(dim=1), "entropy": entropy.sum(dim=1)}
+
+    def _message_bytes(self, raw):
+        """按输出维度顺序，将每席自己的八个符号编码成待发的协议字节。"""
+        if self._msg0_dim != MSG_DIM or self._msg1_dim != MSG_DIM or "messages" not in raw:
+            return None
+        msgs = torch.stack(raw["messages"], dim=1)
+        return ((msgs >= 0).long() << self._message_shifts).sum(dim=-1)
+
+    def _received_state(self, raw_obs, done, state):
+        if self._msg0_dim != MSG_DIM or self._msg1_dim != MSG_DIM:
+            raise ValueError("协议评测要求两个方向各有 8 维消息")
+        obs = torch.as_tensor(raw_obs, device=self._message_shifts.device)
+        first = obs[..., 0] == 0
+        bits = (obs[..., 4, None].long() >> self._message_shifts) & 1
+        incoming = (2 * bits - 1).to(state[-1].dtype).masked_fill(first.unsqueeze(-1), 0)
+        # state 最后两个槽是发送方 0/1；raw 的 MATE_MSG 带的是接收方各自看到的队友字节。
+        state = (*state[:-2], incoming[:, 1], incoming[:, 0])
+        done = torch.as_tensor(done, device=obs.device).bool().reshape(-1) | first[:, 0]
+        return done, state
 
     # ---------------- 训练器接口 ----------------
     def act(self, obs_pair, done, state, device=None):
@@ -490,7 +537,7 @@ class TeamLSTMWrapper(_SupervisedWrapper):
         out = self.postprocess(raw)
         out["value"] = raw["value"]
         out["state"] = raw["state"]
-        return out
+        return self._environment_action(out, obs_pair, self._message_bytes(raw))
 
     def evaluate(self, obs_seq, action_seq, done_seq, state):
         """重放训练序列；logprob、entropy、value 和每项可选监督损失均为 (T,G)。"""
@@ -505,13 +552,8 @@ class TeamLSTMWrapper(_SupervisedWrapper):
         losses_by_step = []
         examples = {}
         with_supervision = self._has_supervised_hook()
-        if with_supervision:
-            device = next(self.parameters()).device
         for t in range(obs_seq.shape[0]):
             obs, action = obs_seq[t], action_seq[t]
-            if with_supervision:
-                raw_obs = torch.as_tensor(obs, device=device)
-                obs = raw_obs.clone()
             raw = self._forward(obs, done_seq[t], state)
             if with_supervision:
                 actor_out = torch.stack((raw["logits0"], raw["logits1"]), dim=1)
@@ -522,7 +564,7 @@ class TeamLSTMWrapper(_SupervisedWrapper):
             for name, rows in fields.items():
                 rows.append(out[name])
             if with_supervision:
-                terms = self._supervised_terms(out, raw_obs, raw_action, actor_out)
+                terms = self._supervised_terms(out, torch.as_tensor(obs), raw_action, actor_out)
                 losses_by_step.append(terms)
                 examples.update(terms)
             state = raw["state"]
@@ -543,16 +585,18 @@ class TeamLSTMWrapper(_SupervisedWrapper):
     def value(self, obs_pair, done, state, device=None):
         return self._forward(obs_pair, done, state)["value"]
 
-    def deterministic_action(self, obs_pair, done, state, device=None, *, protocol_messages=False):
+    def deterministic_action(self, obs_pair, done, state, device=None, *, protocol_messages=None):
+        """返回确定性的原始控制和新状态。可导出的 LSTM 默认按协议读写八位消息。
+
+        protocol_messages 缺省时使用实例的同名属性；显式 False 使用训练时的连续状态。
+        协议模式在每个席位读取本帧 MATE_MSG，在 t=0 使用全零输入并清空该局记忆。
+        """
+        wire = self.protocol_messages if protocol_messages is None else protocol_messages
+        if wire:
+            done, state = self._received_state(obs_pair, done, state)
         raw = self._forward(obs_pair, done, state)
-        action = torch.stack((_greedy_move_kick(raw["logits0"]), _greedy_move_kick(raw["logits1"])), dim=1)
-        state = raw["state"]
-        if protocol_messages:
-            # 导出器用每一位表示一维消息的符号，首次观测仍由 initial_state 提供全零。
-            if self._msg0_dim != MSG_DIM or self._msg1_dim != MSG_DIM:
-                raise ValueError("协议评测要求两个方向各有 8 维消息")
-            state = (*state[:-2], *(torch.where(m >= 0, 1.0, -1.0) for m in state[-2:]))
-        return action, state
+        out = self._environment_action(self.postprocess(raw, deterministic=True), obs_pair, self._message_bytes(raw))
+        return out["action"], raw["state"]
 
     # ---------------- 与环境同步的 reset ----------------
     def reset(self):

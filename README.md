@@ -2,7 +2,7 @@
 
 本仓库在官方 2v2 足球 kit（`kit/`）之上，增加了可配置的 PPO 训练、双队友通信/循环策略训练、
 多对手配组，以及 `.pt -> player.cpp` 导出工具。**`kit/` 保持原样，没有被修改**；
-训练和评测都复用 kit 的 `soccer_env`、协议和 `nnfeat` 特征。
+训练和评测共用 kit 的 `soccer_env` 原始协议。默认 wrapper 用官方 `nnfeat` 生成模型特征并解码动作，也可以替换为自定义输入和输出。
 
 > 更短的一页式说明见 [SUMMARY.md](SUMMARY.md)；规则/提交接口以 [kit/AGENTS.md](kit/AGENTS.md) 和
 > [kit/RULES.md](kit/RULES.md) 为准。
@@ -17,7 +17,8 @@
 └── training/
     ├── config.py            # 唯一参数入口；按“共用 / 仅前馈 PPO / 仅 TBPTT”分区
     ├── models.py            # 前馈与手写单步循环模型（按名字注册）
-    ├── wrapper.py           # Wrapper（前馈）与 TeamLSTMWrapper（双队友整体 + 消息）
+    ├── wrapper.py           # 原始观测的前处理、策略动作分组和五整数控制解码
+    ├── kit_features.py      # 默认 wrapper 调用的官方 48 维特征转换
     ├── reward.py            # 每步训练奖励的输入、默认公式及自定义函数注册表
     ├── opponents.py         # 35 个对手名的解析、外部 bot 进程驱动、协议实现
     ├── checkpoint_io.py     # 检查点与导出文件的原子写入
@@ -40,6 +41,8 @@
 python kit/build.py --init
 ~~~
 
+默认 wrapper 首次转换原始观测时，会调用 C++17 编译器构建小型特征转换库，并缓存在 `training/build/`。覆盖 `preprocess` 的 wrapper 可直接使用自己的特征处理。
+
 初始化后可从仓库根目录运行模板回归测试。
 
 ~~~bash
@@ -51,7 +54,7 @@ python3 -m unittest discover -s training/tests -v
 1. 编辑 `training/config.py`。至少确认：
    - `num_games` 与 `train_opp_games` 之和相等；
    - 首次训练/换训练器时把 `resume_from` 置为 `""`；
-   - TBPTT 版本与普通 PPO 版本的检查点格式不同，不要混用 `resume_from`；
+   - 续训使用同一训练器生成的原始协议 v4 检查点；
    - 当前仓库的 config 是**演示配置**：训练只用 3 个内置 bot（roles/baseline/midfield），
      评测只取 `builtin_baseline`；具体局数与分配看 `num_games/train_opp_games`，
      完整 35 个可选对手见 `training/opponents.py` 开头。
@@ -118,8 +121,8 @@ python kit/play.py player.cpp --preflight
 
 | `RewardStep` 字段 | 形状 | 含义 |
 |---|---|---|
-| `obs`、`next_obs` | `(G, 2, 48)` | A 队两名球员执行动作前后的官方特征。终局时 `next_obs` 已是新一局的开球观测 |
-| `actions` | `(G, 2, 2)` | A 队两名球员本步选择的移动、踢球离散索引 |
+| `obs`、`next_obs` | `(G, 2, 30)` | A 队两名球员动作前后的官方原始 `int64` 观测。终局时 `next_obs` 已是新一局的开球观测 |
+| `actions` | `(G, 2, 5)` | 提交给环境的 `AX AY KX KY MSG` 原始 `int64` 控制，数值为裁判限幅前的本席视角 |
 | `kit_rewards` | `(G, 4, 3)` | 四名球员的官方分量，依次为进球或失球、球的推进量、有效踢球标记。前两名为 A 队 |
 | `done`、`repositioned` | `(G,)` | 布尔标记，前者表示终局，后者表示进球、僵局或换局导致重新摆球 |
 | `score` | `(G, 2)` | `done` 为真的行给出刚结束那一局的 A、B 队比分 |
@@ -148,7 +151,7 @@ REWARD_FUNCTIONS["goals_and_kicks"] = goals_and_kicks
   列表元素形状为 `(B, 宽度)`，外部按列表处理，不区分每个张量的语义。
 - 内置模型：`mlp`、`mlp_shallow`、`linear`（`STATE_SIZES = []`）；`lstm`、`lstm_small`
   （`STATE_SIZES = [128, 128]` 或 `[64, 64]`，手写单步 LSTM，不用 torch 内置 RNN）。
-- **Actor/Critic、两种模式、各模型名都通用**：Actor 输出 `out_dim=58`，消息维度由
+- 默认 Actor 输出 `out_dim=58`（9 种移动、49 种踢球），内置消息维度由
   `player0_msg_dim` / `player1_msg_dim` 决定；Critic 输出 `out_dim=1, msg_dim=0`。
   - 无状态模型放进 TBPTT：`STATE_SIZES = []`，状态列表不占槽位，只看当前输入；
   - 有状态模型放进普通 PPO：普通 PPO 每次传空状态列表，模型从固定零状态开始；
@@ -157,7 +160,7 @@ REWARD_FUNCTIONS["goals_and_kicks"] = goals_and_kicks
   若要单独训练不依赖 BPTT 的消息，可在 Actor 的普通输出头 `out` 中追加消息维度，在自定义 wrapper 中拆分动作 logits 和消息输出，并将消息接入对应的训练目标。
 - `player0_msg_dim` 表示 0 号球员发给 1 号 Actor 和 1 号 Critic 的消息维度；`player1_msg_dim` 表示
   1 号球员发给 0 号 Actor 和 0 号 Critic 的消息维度。维度为 0 时关闭该方向的内置消息通道。
-  两个方向可以不同，非零时输入维度分别为 `48 + player1_msg_dim` 与 `48 + player0_msg_dim`。
+  两个方向可以不同。每席的网络输入宽度为 wrapper 的 `INPUT_DIM` 加队友发来的消息维度，默认 `INPUT_DIM=48`。
 - 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 按各模型 `STATE_SIZES` 和
   非零消息槽位构造状态列表，统一处理清零、按局索引、burn-in 重放和 BPTT。
 - `TeamLSTMWrapper.information_paths()` 返回模型间的跨步信息边和有状态模型；
@@ -167,13 +170,63 @@ REWARD_FUNCTIONS["goals_and_kicks"] = goals_and_kicks
 - `share_*` 为 `True` 时要求两个对应模型名相同，并且两个消息维度相同；
   不同名或消息维度不同会直接拒绝运行，需要把对应 share 设为 `False`。
 
+### 自定义原始观测和动作
+
+环境、采样、PPO 重放和确定性评测都使用官方 `SoccerEnv.raw()` 的观测。每席有 30 个 `int64` 字段，前 29 项是每帧协议，末项是开局头里的 `IDX`。每名球员都以自己向右进攻的视角观察和出招。
+
+| Python 下标 | 内容 |
+|---|---|
+| `0:5` | `T LEFT MY_SCORE OPP_SCORE MATE_MSG`，最后一项是队友上一步发送的字节 |
+| `5:9` | `BX BY BVX BVY` |
+| `9:14`、`14:19`、`19:24`、`24:29` | 自己、队友、对手 0、对手 1 的 `X Y VX VY CD` |
+| `29` | 本席的 `IDX`（0 或 1） |
+
+`preprocess(raw_obs, device)` 决定模型特征和归一化。默认实现把 30 项原始数据转为官方的 48 维特征。改变特征宽度时，在前馈或双队友 wrapper 子类声明相应的 `INPUT_DIM`。
+
+`policy_step(actor_out, policy_action=None, *, deterministic=False)` 定义动作分布、采样、确定性选择和每席的对数概率与熵。`decode_action(policy_action, raw_obs, *, message=None)` 把样本映射为 `AX AY KX KY MSG`，五项均为绝对值不超过 10⁹ 的整数，消息范围为 0–255。移动与踢球向量由裁判按比赛规则限幅。训练时 `act` 的 `action` 交给环境，`policy_action` 交给 `evaluate` 重算概率。训练器保留样本的形状与 dtype，支持标量、多分量和浮点采样。自定义 `act` 省略 `policy_action` 时，训练器使用原始五元控制作为重放样本。若整体覆盖 `postprocess`，请接收 `deterministic` 关键字，以便评测和采样共用同一动作布局。
+
+以下前馈策略只看球相对自己的位置和队友的上一步消息。它用一个三分类分布控制向左、静止、向右，并把所选索引作为消息发给队友。双队友 wrapper 也可覆盖这三个方法，动作分布的批次维度包含两名球员。
+
+~~~python
+import torch
+from torch.distributions import Categorical
+from training.ppo_soccer_ff import CONFIG, Wrapper, run
+
+
+class HorizontalWrapper(Wrapper):
+    INPUT_DIM = 3
+    ACTOR_OUT_DIM = 3
+
+    def preprocess(self, obs, device=None):
+        raw = torch.as_tensor(obs, device=next(self.parameters()).device if device is None else device)
+        dx = (raw[..., 5] - raw[..., 9]).float() / 6000
+        dy = (raw[..., 6] - raw[..., 10]).float() / 4000
+        return torch.stack((dx, dy, raw[..., 4].float() / 255), dim=-1)
+
+    def policy_step(self, actor_out, policy_action=None, *, deterministic=False):
+        dist = Categorical(logits=actor_out)
+        if policy_action is None:
+            policy_action = actor_out.argmax(-1) if deterministic else dist.sample()
+        return policy_action, dist.log_prob(policy_action), dist.entropy()
+
+    def decode_action(self, policy_action, raw_obs, *, message=None):
+        control = policy_action.new_zeros((*policy_action.shape, 5), dtype=torch.int64)
+        control[..., 0] = (policy_action - 1) * 40
+        control[..., 4] = policy_action
+        return control
+
+
+run(CONFIG, wrapper_factory=HorizontalWrapper)
+~~~
+
 ### 给 wrapper 增加监督损失
 
 在包装器子类中实现 `supervised_losses(self, obs, action, actor_out, value)`，返回 `{名称: 损失张量}`。钩子复用 PPO 更新时的前向计算，`actor_out` 包含完整的普通输出头。可以在同一个字典中返回多项，并在每项上乘以需要的系数。默认返回空字典。
 
 | 钩子输入或返回值 | 前馈 `Wrapper` | 双队友 `TeamLSTMWrapper` |
 |---|---|---|
-| `obs`、`action` | `(B, 48)`、`(B, 2)` | `(B, 2, 48)`、`(B, 2, 2)` |
+| `obs` | `(B, 30)` 原始观测 | `(B, 2, 30)` 原始观测 |
+| `action` | wrapper 的重放样本，默认 `(B, 2)` | wrapper 的重放样本，默认 `(B, 2, 2)` |
 | `actor_out`、`value` | `(B, D)`、`(B,)` | `(B, 2, D)`、`(B,)` |
 | 每项损失 | 每名球员一个值，形状 `(B,)` | 每局一个值，形状 `(B,)`。两名球员各有误差时，在钩子中按队友维度归约 |
 
@@ -182,6 +235,7 @@ REWARD_FUNCTIONS["goals_and_kicks"] = goals_and_kicks
 例如，下面的前馈 wrapper 用第 59 个输出监督预测球员与球的归一化距离，前 58 个输出仍负责比赛动作。从仓库根目录运行这个 Python 示例即可使用自定义包装器。
 
 ~~~python
+import torch
 from training.ppo_soccer_ff import CONFIG, Wrapper, run
 
 
@@ -189,7 +243,9 @@ class DistanceWrapper(Wrapper):
     ACTOR_OUT_DIM = Wrapper.ACTOR_OUT_DIM + 1
 
     def supervised_losses(self, obs, action, actor_out, value):
-        error = actor_out[:, -1] - obs[:, 26]
+        delta = (obs[:, 5:7] - obs[:, 9:11]).float()
+        distance = torch.linalg.vector_norm(delta, dim=-1) / 6000
+        error = actor_out[:, -1] - distance
         return {"ball_distance": 0.1 * error.square()}
 
 
@@ -227,11 +283,10 @@ run(CONFIG, wrapper_factory=DistanceWrapper)
 - 使用 `wrapper_factory` 添加了可训练参数时，续训传入相同的包装器构造器。
 - 普通 PPO：`training/checkpoints/<exp_name>_iterNNNNNNN.pt`；
 - TBPTT：`training/checkpoints/<exp_name>_lstm_iterNNNNNNN.pt`；
-- 两个训练器格式不同：把 TBPTT 的 `resume_from` 指向普通 PPO 检查点会明确报错；
+- 开发版检查点统一使用 `format_version=4`。`trainer` 区分 `ff` 和 `team_lstm`，`builtin_inference` 记录特征和动作映射能否使用内置导出器。续训会核对训练器类型。
 - 续训恢复模型、优化器、轮数和 `global_step`。改变并行局数或 rollout 长度后，从已有 `global_step` 计算剩余的完整批次和学习率进度。
 - 续训从开球重新开始，环境、动作和洗牌种子由 `seed` 与断点的 `global_step` 派生。同一断点可复现，不同断点使用不同采样流；TBPTT 的 Actor/Critic 状态和消息从零开始。
-- TBPTT 新版检查点使用统一模型接口（format 3），**旧版 TBPTT 检查点不再兼容**，
-  需要重新训练；普通 PPO 与 TBPTT 检查点也互不通用；
+- 切换到原始观测和五整数动作的开发版时，请从头训练生成 v4 权重，再用于续训或导出。
 - `training/runs`、`training/checkpoints`、`__pycache__`、`build` 已在 `.gitignore` 中。
 
 ## 导出 player.cpp
@@ -240,7 +295,7 @@ run(CONFIG, wrapper_factory=DistanceWrapper)
 
 - 前馈 Wrapper：`mlp` / `mlp_shallow` / `linear`（只导出 actor，跳过 critic）；
 - TeamLSTMWrapper：`lstm` / `lstm_small`（共享或分开网络均可；跳过 critic）；
-- 内置导出器使用 58 维动作头。自定义 wrapper 扩展了 Actor 输出宽度时，提交需要对应的 C++ 转换；
+- 内置导出器使用官方 48 维特征和 9+49 动作解码。新的检查点会标记自定义推理逻辑，即使权重尺寸相同，自定义特征、动作分组或控制映射也需要对应的 C++ 实现。只添加训练监督项且维度相符的模型可继续使用内置导出器；
 - 其它模型组合（例如普通 PPO 选 LSTM actor、TBPTT 选 MLP actor）目前没有自动导出，
   需要自行实现转换；训练本身是支持的；
 - 权重先量化为 `i8` / `f16` / `f32`，再按 **20 bit/UTF-8 字符**编码；

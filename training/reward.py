@@ -14,8 +14,8 @@ import numpy as np
 class RewardStep:
     """G 局比赛的一次环境转移。奖励函数只读使用这些数组。
 
-    obs 和 next_obs 是动作前后的 A 队两席观测，形状均为 (G, 2, 48)。
-    actions 是本步这两席的离散移动、踢球动作，形状为 (G, 2, 2)。
+    obs 和 next_obs 是动作前后的 A 队两席原始 int64 观测，形状均为 (G, 2, 30)，字段顺序与 kit 的 raw() 一致。
+    actions 是提交给裁判的 AX AY KX KY MSG 原始 int64 控制，形状为 (G, 2, 5)。
     kit_rewards 是官方环境的 (G, 4, 3) 浮点数组。球员顺序为 A0、A1、B0、B1，
     三个分量依次为本队进球或失球、球朝对方球门的推进量、本席有效踢球标记。
     done 是 (G,) 布尔数组，score 形状为 (G, 2)。done 为真时，该行给出本步终场的 (A 队分数, B 队分数)，
@@ -35,12 +35,18 @@ class RewardStep:
 RewardFunction = Callable[[RewardStep, float], np.ndarray]
 
 
+def _ball_distance(raw_obs: np.ndarray) -> np.ndarray:
+    # 官方 nnfeat 的距离项使用双精度几何，除以 6000 后保存为 float32。
+    dx = raw_obs[..., 5].astype(np.float64) - raw_obs[..., 9]
+    dy = raw_obs[..., 6].astype(np.float64) - raw_obs[..., 10]
+    return (np.sqrt(dx * dx + dy * dy) / 6000.0).astype(np.float32)
+
+
 def default_reward(step: RewardStep, shaping: float) -> np.ndarray:
     """A 队各席的进球与推进奖励，加上连续局面中接近球的塑形奖励。"""
     rewards = step.kit_rewards[:, :2, 0] + step.kit_rewards[:, :2, 1]
     if shaping:
-        # 官方特征 26 为本席到球的距离 / 6000。
-        closer = np.clip(step.obs[..., 26] - step.next_obs[..., 26], -0.1, 0.1)
+        closer = np.clip(_ball_distance(step.obs) - _ball_distance(step.next_obs), -0.1, 0.1)
         closer[step.repositioned] = 0
         rewards += shaping * closer
     return rewards

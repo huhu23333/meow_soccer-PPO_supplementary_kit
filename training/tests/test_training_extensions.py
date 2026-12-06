@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from training import ppo_soccer_ff as ff, ppo_soccer_tbptt as tbptt
 from training.config import Config
 from training.reward import REWARD_FUNCTIONS
-from training.wrapper import TeamLSTMWrapper, Wrapper, supervised_loss_terms
+from training.wrapper import N_KICK, TeamLSTMWrapper, Wrapper, supervised_loss_terms
 
 
 class TrainingExtensionTests(unittest.TestCase):
@@ -26,7 +26,9 @@ class TrainingExtensionTests(unittest.TestCase):
                 reward_steps = []
 
                 def per_player_reward(step, shaping):
-                    self.assertEqual(step.actions.shape, (2, 2, 2))
+                    self.assertEqual(step.actions.shape, (2, 2, 5))
+                    self.assertEqual(step.obs.shape, (2, 2, 30))
+                    self.assertEqual(step.obs.dtype, np.int64)
                     self.assertEqual(step.kit_rewards.shape, (2, 4, 3))
                     reward_steps.append(step)
                     return np.tile([3.0, 7.0], (2, 1))
@@ -45,9 +47,9 @@ class TrainingExtensionTests(unittest.TestCase):
                         wrappers.append(self)
 
                     def supervised_losses(self, obs, action, actor_out, value):
-                        # 真实观测的第 47 维编码剩余步数，五帧的标签依次为 1..5。
-                        remaining = obs[:, 47] if mode == "ff" else obs[:, 0, 47]
-                        target = 1 + ((1 - remaining) * 1200).round()
+                        # 官方原始观测的 T 从 0 开始，五帧的标签依次为 1..5。
+                        tick = obs[:, 0] if mode == "ff" else obs[:, 0, 0]
+                        target = 1 + tick
                         head_error = (actor_out[..., -1] - 1).square()
                         if mode != "ff":
                             head_error = head_error.mean(dim=-1)
@@ -95,7 +97,7 @@ class TrainingExtensionTests(unittest.TestCase):
             ACTION_DIM = TeamLSTMWrapper.ACTION_DIM + 1
 
         with torch.no_grad():
-            obs = torch.zeros(16, 2, ff.OBS_DIM)
+            obs = torch.zeros(16, 2, ff.RAW_DIM, dtype=torch.int64)
             done = torch.zeros(16)
             single = Single("linear", "linear")
             team = Team("linear", "linear", critic0_model="linear", critic1_model="linear", msg0_dim=0, msg1_dim=0)
@@ -104,10 +106,11 @@ class TrainingExtensionTests(unittest.TestCase):
                 layer.bias.zero_()
                 layer.bias[-1] = 1000.0
             greedy, _ = team.deterministic_action(obs, done, ())
-            self.assertTrue((greedy[..., 1] == 0).all())
-            self.assertTrue((single.greedy_action(obs[:, 0])[:, 1] == 0).all())
-            for action in (single.act(obs[:, 0])["action"], team.act(obs, done, ())["action"]):
-                self.assertTrue((action[..., 1] < ff.N_KICK).all())
+            self.assertTrue((greedy[..., :4] == 0).all())
+            self.assertTrue((single.greedy_action(obs[:, 0])[..., :4] == 0).all())
+            for out in (single.act(obs[:, 0]), team.act(obs, done, ())):
+                self.assertEqual(out["action"].shape[-1], 5)
+                self.assertTrue((out["policy_action"][..., 1] < N_KICK).all())
 
     def test_sparse_recurrent_supervision_preserves_each_terms_timestep(self):
         class Sparse(TeamLSTMWrapper):
@@ -120,7 +123,7 @@ class TrainingExtensionTests(unittest.TestCase):
                 return {}
 
         model = Sparse("lstm_small", "lstm_small", critic0_model="linear", critic1_model="linear")
-        obs = torch.zeros(4, 2, 2, ff.OBS_DIM)
+        obs = torch.zeros(4, 2, 2, ff.RAW_DIM, dtype=torch.int64)
         obs[:, 0, 0, 0] = torch.arange(4)
         out = model.evaluate(obs, torch.zeros(4, 2, 2, 2, dtype=torch.long), torch.zeros(4, 2),
                              model.initial_state(2))
@@ -143,10 +146,10 @@ class TrainingExtensionTests(unittest.TestCase):
                 return super().postprocess({"logits0": first, "logits1": second}, action)
 
         model = LegacyTeam("linear", "linear", critic0_model="linear", critic1_model="linear", msg0_dim=0, msg1_dim=0)
-        obs = torch.zeros(3, 2, 2, ff.OBS_DIM)
+        obs = torch.zeros(3, 2, 2, ff.RAW_DIM, dtype=torch.int64)
         done = torch.zeros(3, 2)
         samples = [model.act(frame, d, ()) for frame, d in zip(obs, done)]
-        result = model.evaluate(obs, torch.stack([s["action"] for s in samples]), done, ())
+        result = model.evaluate(obs, torch.stack([s["policy_action"] for s in samples]), done, ())
         torch.testing.assert_close(result["logprob"], torch.stack([s["logprob"] for s in samples]))
         self.assertEqual(supervised_loss_terms(result), {})
 
@@ -162,7 +165,7 @@ class TrainingExtensionTests(unittest.TestCase):
 
         def from_restart(step, shaping):
             if step.repositioned[0]:
-                flags.append((bool(step.done[0]), float(step.next_obs[0, 0, 47])))
+                flags.append((bool(step.done[0]), int(step.next_obs[0, 0, 1])))
             return np.repeat(step.repositioned[:, None], 2, axis=1)
 
         with patch.dict(REWARD_FUNCTIONS, restart=from_restart):
@@ -171,10 +174,10 @@ class TrainingExtensionTests(unittest.TestCase):
         env.env.set_opp(0, "", immediate=False)
         env.reset_episodes([11011], [0])
         for tick in range(1, 1201):
-            _, reward, _, _ = env.step([[5, 0], [5, 0]])
+            _, reward, _, _ = env.step([[-40, 0, 0, 0, 0], [-40, 0, 0, 0, 0]])
             np.testing.assert_array_equal(reward, [float(tick % 300 == 0)] * 2)
         self.assertEqual([done for done, _ in flags], [False, False, False, True])
-        self.assertEqual(flags[-1][1], 1.0)
+        self.assertEqual(flags[-1][1], 1200)
 
 
 if __name__ == "__main__":

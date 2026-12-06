@@ -33,10 +33,10 @@
 | 训练超参/局数/对手/评测/日志/检查点 | `training/config.py` | 唯一参数入口；注意共用参数与两个脚本专属参数的分区 |
 | 模型结构 | `training/models.py` | 在 `MODEL_CLASSES` 注册新模型；统一实现 `forward(x, state=None) -> (out, msg, new_state)`；用 `STATE_SIZES` 声明跨步状态宽度（空列表表示无状态），`msg_dim=0` 返回空消息 |
 | BPTT 的 Actor/Critic 选择 | `training/config.py` | `player0/1_model` + `player0/1_msg_dim` + `share_teammate_network`；`critic0/1_model` + `share_teammate_critic`；所有内置模型名可任填 Actor/Critic；share 为 True 时要求同名且消息维度相同 |
-| 前处理/后处理/reset | `training/wrapper.py` | `preprocess`、`postprocess`、`reset` 可改；训练器只依赖 `act/evaluate/value/deterministic_action` 的固定输出键 |
-| 队友消息的语义/形式 | `training/wrapper.py` | `player0_msg_dim` / `player1_msg_dim` 控制两个方向的消息维度，0 表示该方向不通信；当前为确定性隐向量，可改为离散消息或接入 env msg 通道，保持 `state`/接口契约 |
+| 原始观测和动作 | `training/wrapper.py` | `preprocess` 接受官方 30 项整数观测，`policy_step` 定义分布及重放概率，`decode_action` 生成 `AX AY KX KY MSG`。PPO 独立保存 `policy_action` |
+| 队友消息的语义/形式 | `training/wrapper.py` | `player0_msg_dim` / `player1_msg_dim` 控制两个方向的消息维度，0 表示该方向不通信；内置训练通过连续消息计算跨步梯度。自定义协议消息可由 `decode_action` 写入第 5 个控制字段，下一步从原始观测的 `MATE_MSG` 读取 |
 | 对手列表与解析 | `training/opponents.py` | 增删对手名/程序路径；外部 bot 仍按 `kit/RULES.md` 协议执行，不修改 kit |
-| 训练奖励 | `training/reward.py` | 注册 `fn(step, shaping)`，通过 `Config.reward_fn` 选择。返回每局两人的奖励，双队友策略使用队内平均值 |
+| 训练奖励 | `training/reward.py` | 注册 `fn(step, shaping)`，通过 `Config.reward_fn` 选择。Reward 接收原始 30 字段观测及五整数控制，返回每局两人的奖励，双队友策略使用队内平均值 |
 | 评测指标 | `training/ppo_soccer_ff.py` | 两个训练器共用 `evaluate_games` 与 `EVAL_TB_METRICS`，胜平负来自官方终局比分 |
 | TBPTT 分段策略 | `training/config.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；改 `num_steps` 会同时影响 rollout 长度和 BPTT 上限 |
 | 自定义包装器导出 | `training/export_player.py` | 内置模型/包装器已适配；自定义包装器需自行实现转换，20 bit/字符的编码/解码代码可复用 |
@@ -49,7 +49,7 @@
 - **共享网络约束**：`share_teammate_network=True` 时必须 `player0_model == player1_model` 且
   `player0_msg_dim == player1_msg_dim`；`share_teammate_critic=True` 时必须
   `critic0_model == critic1_model` 且消息维度相同；想分别建两个网络请设为 `False`。
-- **TBPTT 检查点格式**：统一模型接口后新版 TBPTT 检查点为 format 3，旧版（Critic 在 Actor 内/旧模型键）不再兼容。
+- **开发版检查点**：两种训练器都写入原始协议格式 v4，显式记录训练器类型和内置推理标记。请用当前版本生成权重进行续训和导出。
 - **TBPTT 比赛消息**：策略训练使用连续消息。可导出的双向 8 维 LSTM 在确定性评测和 C++ 推理时，都用官方 `MSG` 的 8 个符号位。
 - **检查点格式**：普通 PPO 与 TBPTT 的 `.pt` 不通用，`resume_from` 不要混指；
   TBPTT 续训不恢复 Actor/Critic 的状态/消息（无状态模型没有状态；环境重新开局）。

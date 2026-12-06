@@ -12,7 +12,7 @@
 - 模型定义在 training/models.py，使用统一构造 / 前向接口；普通 PPO 不使用循环状态和消息：
   传空状态列表、msg_dim=0（循环模型在此模式下从固定零状态开始）。前处理 / 后处理 / reset 在
   training/wrapper.py 的 Wrapper 包装器里，模型的输入输出维度由包装器声明自动确定。
-  续训时结构或输入输出尺寸不一致会拒绝启动；仅名称不同、或旧检查点没有记录模型名时，都会在 CLI 询问是否确认转换。
+  续训使用当前原始协议格式；模型重命名但权重结构一致时会询问是否继续。
 - evaluate 可返回具名的 supervised_losses，各项按样本求平均并随 PPO 一次反传。
 - 训练奖励通过 config.reward_fn 选择，逐步数据和计算接口见 training/reward.py。
 - TensorBoard 的 charts/steps 同时记录当前 global_step（斜率 1 的直线）与 total_timesteps（水平线）。
@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import copy
-import math
 import random
 import sys
 import time
@@ -46,14 +45,14 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 if __package__:
-    from .checkpoint_io import atomic_output, read_checkpoint
+    from .checkpoint_io import CHECKPOINT_FORMAT_VERSION, atomic_output, read_training_checkpoint, uses_builtin_inference
     from .config import CONFIG, HERE, TRAIN, Config, validate_common_config
     from .models import model_structure
     from .opponents import STALL_STEPS, ExternalBots, OpponentSpec, resolve_opponent
     from .reward import DEFAULT_REWARD_NAME, RewardStep, compute_reward, resolve_reward
     from .wrapper import Wrapper, supervised_loss_terms
 else:
-    from checkpoint_io import atomic_output, read_checkpoint
+    from checkpoint_io import CHECKPOINT_FORMAT_VERSION, atomic_output, read_training_checkpoint, uses_builtin_inference
     from config import CONFIG, HERE, TRAIN, Config, validate_common_config
     from models import model_structure
     from opponents import STALL_STEPS, ExternalBots, OpponentSpec, resolve_opponent
@@ -63,9 +62,9 @@ else:
 if str(TRAIN) not in sys.path:
     sys.path.insert(0, str(TRAIN))
 
-from soccer_env import N_KICK, N_MOVE, OBS_DIM, SoccerEnv  # noqa: E402
+from soccer_env import RAW_DIM, SoccerEnv  # noqa: E402
 
-CHECKPOINT_FORMAT_VERSION = 2
+_BUILTIN_WRAPPER = Wrapper
 
 # 评测写入 TensorBoard 的指标；不同对手的同名指标会叠在同一张图上
 EVAL_TB_METRICS = (
@@ -105,39 +104,17 @@ def resolve_path(path_str: str) -> Path:
     return path if path.is_absolute() else (HERE / path).resolve()
 
 
-def _lround(x: float) -> int:
-    return int(math.floor(x + 0.5)) if x >= 0 else int(math.ceil(x - 0.5))
-
-
-def _build_decode_tables():
-    """离散动作（移动 0..8、踢球 0..48）→ 原始动作，逐项与 kit/train/nnfeat.hpp 的 nnf::decode 一致。"""
-    move = np.zeros((N_MOVE, 5), dtype=np.int64)
-    for k in range(1, N_MOVE):
-        ang = (k - 1) * math.pi / 4.0
-        move[k, 0] = _lround(40.0 * math.cos(ang))
-        move[k, 1] = _lround(40.0 * math.sin(ang))
-    kick = np.zeros((N_KICK, 5), dtype=np.int64)
-    for k in range(1, N_KICK):
-        direction = (k - 1) % 24
-        power = 800.0 if (k - 1) < 24 else 400.0
-        ang = direction * (2.0 * math.pi / 24.0)
-        kick[k, 2] = _lround(power * math.cos(ang))
-        kick[k, 3] = _lround(power * math.sin(ang))
-    return move, kick
-
-
-MOVE_RAW, KICK_RAW = _build_decode_tables()
-
-
-def decode_actions(action):
-    """(num_envs, 2) 的 (移动, 踢球) → (num_games, 2, 5) 原始动作，与 nnf::decode 逐位一致。"""
-    a = np.asarray(action, dtype=np.int32).reshape(-1, 2)
-    move, kick = a.T
-    # 官方解码器对越界的分量输出 0，其余分量照常生效。
-    move = np.where((0 <= move) & (move < N_MOVE), move, 0)
-    kick = np.where((0 <= kick) & (kick < N_KICK), kick, 0)
-    raw = MOVE_RAW[move] + KICK_RAW[kick]
-    return raw.reshape(-1, 2, 5)
+def store_policy_action(buffer, step, sample, num_steps, batch_size, device):
+    """按包装器实际采样的形状和 dtype 存储 PPO 重放数据。首维是球员或局。"""
+    sample = torch.as_tensor(sample)
+    if sample.ndim == 0 or sample.shape[0] != batch_size:
+        raise ValueError(f"policy_action 的首维应为 {batch_size}，实际形状为 {tuple(sample.shape)}")
+    if buffer is None:
+        buffer = torch.empty((num_steps, *sample.shape), dtype=sample.dtype, device=device)
+    elif buffer.shape[1:] != sample.shape or buffer.dtype != sample.dtype:
+        raise ValueError("同一训练过程中 policy_action 的样本形状和 dtype 必须一致")
+    buffer[step].copy_(sample.detach())
+    return buffer
 
 
 class SoccerVecEnv:
@@ -182,15 +159,20 @@ class SoccerVecEnv:
                 else:
                     self.env.set_opp(g, "")  # B 队由 Python 侧外部 bot 控制
                     external_specs[g] = spec
-            self.single_observation_space = SimpleNamespace(shape=(OBS_DIM,))
-            self.single_action_space = SimpleNamespace(shape=(2,))
+            self.single_observation_space = SimpleNamespace(shape=(RAW_DIM,), dtype=np.int64)
+            self.single_action_space = SimpleNamespace(shape=(5,), dtype=np.int64)
             if external_specs:
                 self.external = ExternalBots(external_specs, num_games)
             self.last_score = np.zeros((num_games, 2), dtype=np.int32)
-            self.obs = self.env.obs()[:, :2]
+            self._raw_obs = self.env.raw()
         except BaseException:
             self.close()
             raise
+
+    @property
+    def obs(self):
+        """A 队两个席位的官方原始整数观测，每名球员各 30 个字段。"""
+        return self._raw_obs[:, :2].copy()
 
     def reset_episodes(self, seeds, first_kicks):
         """用指定种子重开全部局（评测用），外部 bot 同步重启。"""
@@ -206,8 +188,8 @@ class SoccerVecEnv:
             self.external.start_all()
         self.steps_since_kick.fill(0)
         self.last_score.fill(0)
-        self.obs = self.env.obs()[:, :2]
-        return self.obs.reshape(-1, OBS_DIM)
+        self._raw_obs = self.env.raw()
+        return self.obs.reshape(-1, RAW_DIM)
 
     def reset(self):
         # 构造或自动换局时环境已在开球位；中途 reset 必须同时重开物理和外部进程。
@@ -215,26 +197,32 @@ class SoccerVecEnv:
         if ticks.any():
             seeds = self.reset_rng.integers(0, 2**31, size=self.num_games)
             return self.reset_episodes(seeds, np.arange(self.num_games) % 2)
-        return self.obs.reshape(-1, OBS_DIM)
+        return self.obs.reshape(-1, RAW_DIM)
 
     def step(self, action):
-        action = np.asarray(action, dtype=np.int32).reshape(self.num_envs, 2)
-        if self.external is None:
-            act = np.zeros((self.num_games, 4, 2), dtype=np.int32)
-            act[:, :2] = action.reshape(self.num_games, 2, 2)
-            rew, done, score = self.env.step(act)
-        else:
-            raw = np.zeros((self.num_games, 4, 5), dtype=np.int64)
-            raw[:, :2] = decode_actions(action)
-            self.external.send(self.env.raw())  # bot 需要这一步开始前的局面
-            raw[:, 2:4] = self.external.recv()[:, 2:4]
-            rew, done, score = self.env.step_raw(raw)
-            if done.any():
-                for g in np.where(done > 0)[0]:
-                    if int(g) in self.external.specs:
-                        self.external.restart(int(g))
-        previous_obs = self.obs
-        self.obs = self.env.obs()[:, :2]
+        if torch.is_tensor(action):
+            action = action.detach().cpu().numpy()
+        action = np.asarray(action)
+        if action.shape not in ((self.num_envs, 5), (self.num_games, 2, 5)):
+            raise ValueError(f"每名球员须提交 AX AY KX KY MSG，期望 {(self.num_games, 2, 5)} "
+                             f"或 {(self.num_envs, 5)}，收到 {action.shape}")
+        if action.dtype.kind not in "iu":
+            raise TypeError(f"原始控制须为整数，收到 {action.dtype}")
+        if action.dtype.kind == "u" and action.dtype.itemsize == 8 and int(action.max()) > np.iinfo(np.int64).max:
+            raise ValueError("原始控制无法用 int64 表示")
+
+        raw = np.zeros((self.num_games, 4, 5), dtype=np.int64)
+        raw[:, :2] = action.reshape(self.num_games, 2, 5)
+        if self.external is not None:
+            self.external.send(self._raw_obs)
+            raw[:, 2:] = self.external.recv()[:, 2:]
+        rew, done, score = self.env.step_raw(raw)
+        if self.external is not None:
+            for g in np.flatnonzero(done):
+                if int(g) in self.external.specs:
+                    self.external.restart(int(g))
+        previous_obs = self._raw_obs[:, :2]
+        self._raw_obs = self.env.raw()
         self.last_score = np.asarray(score, dtype=np.int32).copy()
         if self.reward_fn is None:
             # 比赛评测只读取官方终局比分。
@@ -248,12 +236,12 @@ class SoccerVecEnv:
                 repositioned |= self.steps_since_kick >= STALL_STEPS
             self.steps_since_kick[repositioned] = 0
             transition = RewardStep(
-                obs=previous_obs, next_obs=self.obs, actions=action.reshape(self.num_games, 2, 2),
+                obs=previous_obs, next_obs=self._raw_obs[:, :2], actions=raw[:, :2],
                 kit_rewards=rew, done=terminal, score=self.last_score, repositioned=repositioned,
             )
             rewards = compute_reward(self.reward_fn, transition, self.shaping).reshape(-1)
         dones = np.repeat(done, 2)
-        return self.obs.reshape(-1, OBS_DIM), rewards, dones, {"reward": rewards, "terminated": dones}
+        return self.obs.reshape(-1, RAW_DIM), rewards, dones, {"reward": rewards, "terminated": dones}
 
     def close(self) -> None:
         try:
@@ -306,7 +294,7 @@ def _evaluate_opponent(wrapper: Wrapper, cfg: Config, device: torch.device, oppo
     eval_wrapper.reset()
 
     def choose_action(obs_pair, done):
-        return eval_wrapper.greedy_action(obs_pair.reshape(-1, OBS_DIM), device=device).cpu().numpy()
+        return eval_wrapper.greedy_action(obs_pair.reshape(-1, RAW_DIM), device=device)
 
     return evaluate_games(cfg, opponent, choose_action)
 
@@ -377,6 +365,8 @@ def save_checkpoint(
 ) -> None:
     checkpoint = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
+        "trainer": "ff",
+        "builtin_inference": uses_builtin_inference(wrapper, _BUILTIN_WRAPPER, "greedy_action"),
         "config": asdict(cfg),
         "models": {"actor": cfg.actor_model, "critic": cfg.critic_model},
         # 包装器声明的模型输入/输出尺寸；续训时不一致会拒绝加载
@@ -393,20 +383,7 @@ def save_checkpoint(
 
 
 def load_checkpoint(path: Path) -> dict:
-    # 一律先读回 CPU：agent / optimizer 的 load_state_dict 会按参数所在设备放置
-    checkpoint = read_checkpoint(path)
-    if checkpoint.get("format_version") != CHECKPOINT_FORMAT_VERSION:
-        raise SystemExit(
-            f"检查点格式版本不匹配：{checkpoint.get('format_version')} != {CHECKPOINT_FORMAT_VERSION}"
-            "（旧版检查点只用于逐位复现，已不再兼容）"
-        )
-    if not any(isinstance(k, str) and k.startswith("pi.") for k in checkpoint["agent"]):
-        raise SystemExit("续训需要普通 PPO 检查点，缺少前馈包装器的 pi.* 参数")
-    return checkpoint
-
-
-def _sub_structure(state_dict, prefix):
-    return sorted((k[len(prefix) + 1 :], tuple(v.shape)) for k, v in state_dict.items() if k.startswith(prefix + "."))
+    return read_training_checkpoint(path, "ff")
 
 
 def _ask_confirm(message: str) -> bool:
@@ -419,50 +396,17 @@ def _ask_confirm(message: str) -> bool:
 
 
 def check_resume_models(checkpoint, cfg: Config, wrapper: Wrapper, confirm=_ask_confirm) -> None:
-    """续训前检查检查点里的 Actor/Critic 结构与 config 指定的模型是否一致。
-
-    - 检查点记录了模型输入/输出尺寸且与当前包装器声明不一致：拒绝启动（SystemExit）。
-    - 结构不一致：拒绝启动（SystemExit）。
-    - 结构一致、只是检查点记录的名称与 config 不同：在 CLI 询问是否按更名转换，确认则继续，否则退出。
-    - 旧检查点没有记录模型名（models 字段缺失）：结构一致时也会询问是否按 config 模型转换，确认才继续。
-    """
-    saved_dims = checkpoint.get("dims")
-    if saved_dims is not None:
-        current_dims = wrapper.dims()
-        dim_diffs = [
-            f"  {name}: 检查点={saved_dims.get(name)!r} 当前={value!r}"
-            for name, value in current_dims.items()
-            if saved_dims.get(name) != value
-        ]
-        if dim_diffs:
-            raise SystemExit(
-                "续训失败：检查点模型输入/输出尺寸与当前包装器不一致，拒绝加载：\n" + "\n".join(dim_diffs)
-            )
-    saved = checkpoint.get("models") or {}
-    saved_names = {"actor": saved.get("actor"), "critic": saved.get("critic")}
+    """校验当前包装器的特征维度、全部权重形状和模型名。"""
+    if checkpoint.get("dims") != wrapper.dims():
+        raise SystemExit("续训失败：检查点模型输入/输出尺寸与当前包装器不一致")
+    saved_names = checkpoint["models"]
     config_names = {"actor": cfg.actor_model, "critic": cfg.critic_model}
+    if any(not isinstance(saved_names.get(role), str) for role in config_names):
+        raise SystemExit("续训失败：检查点缺少 Actor 或 Critic 模型名")
     state = checkpoint["agent"]
-    models = {"actor": wrapper.pi, "critic": wrapper.vf}
-    prefixes = {"actor": "pi", "critic": "vf"}
-    for role in ("actor", "critic"):
-        ckpt_structure = _sub_structure(state, prefixes[role])
-        cur_structure = model_structure(models[role])
-        if ckpt_structure != cur_structure:
-            raise SystemExit(
-                f"续训失败：检查点里的 {role} 模型结构与 config 指定的 {config_names[role]!r} 不一致，拒绝启动。"
-            )
-    if any(saved_names[role] is None for role in ("actor", "critic")):
-        # 旧检查点没有记录模型名（models 字段缺失或不全）：结构已校验一致，询问是否按 config 模型转换加载
-        message = (
-            "检查点没有记录模型名（旧格式），其结构与 config 指定的模型完全一致：\n"
-            f"  actor = {config_names['actor']!r}（结构一致）\n"
-            f"  critic = {config_names['critic']!r}（结构一致）\n"
-            "是否按 config 指定的模型转换并继续加载？"
-        )
-        if not confirm(message):
-            raise SystemExit("已取消续训（未确认旧检查点模型转换）。")
-        print("已确认旧检查点按 config 指定的模型转换加载。", flush=True)
-        return
+    if (not all(isinstance(v, torch.Tensor) for v in state.values())
+            or sorted((key, tuple(v.shape)) for key, v in state.items()) != model_structure(wrapper)):
+        raise SystemExit("续训失败：检查点与当前包装器的模型结构不一致")
     renamed = [
         (role, saved_names[role], config_names[role])
         for role in ("actor", "critic")
@@ -599,15 +543,15 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
     envs = RecordEpisodeStatistics(raw_env)
 
     # ALGO Logic: Storage setup
-    obs = torch.zeros((cfg.num_steps, num_envs) + envs.single_observation_space.shape).to(device)
-    actions = torch.zeros((cfg.num_steps, num_envs) + envs.single_action_space.shape, dtype=torch.long, device=device)
+    obs = torch.empty((cfg.num_steps, num_envs, RAW_DIM), dtype=torch.int64, device="cpu")
+    actions = None  # 策略样本的形状和 dtype 由 wrapper 第一次采样决定。
     logprobs = torch.zeros((cfg.num_steps, num_envs)).to(device)
     rewards = torch.zeros((cfg.num_steps, num_envs)).to(device)
     dones = torch.zeros((cfg.num_steps, num_envs)).to(device)
     values = torch.zeros((cfg.num_steps, num_envs)).to(device)
 
     # TRY NOT TO MODIFY: start the game
-    next_obs = torch.Tensor(envs.reset()).to(device)
+    next_obs = torch.from_numpy(envs.reset())
     next_done = torch.zeros(num_envs).to(device)
     wrapper.reset()  # 与环境同步：新 episode 开始时清空包装器的辅助历史状态
 
@@ -630,12 +574,12 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
                 out = wrapper.act(next_obs)
                 action, logprob, value = out["action"], out["logprob"], out["value"]
                 values[step] = value
-            actions[step] = action
+            actions = store_policy_action(actions, step, out.get("policy_action", action), cfg.num_steps, num_envs, device)
             logprobs[step] = logprob
 
-            observation, reward, done, info = envs.step(action.cpu().numpy())
+            observation, reward, done, info = envs.step(action)
             rewards[step] = torch.as_tensor(reward, device=device)
-            next_obs = torch.as_tensor(observation, dtype=torch.float32, device=device)
+            next_obs = torch.from_numpy(observation)
             next_done = torch.as_tensor(done, dtype=torch.float32, device=device)
 
             finished = np.flatnonzero(done)
@@ -665,9 +609,9 @@ def _train(cfg: Config, resources: ExitStack, wrapper_factory) -> None:
             returns = advantages + values
 
         # flatten the batch
-        b_obs = obs.reshape((-1,) + envs.single_observation_space.shape)
+        b_obs = obs.flatten(0, 1)
         b_logprobs = logprobs.reshape(-1)
-        b_actions = actions.reshape((-1,) + envs.single_action_space.shape)
+        b_actions = actions.flatten(0, 1)
         b_advantages = advantages.reshape(-1)
         b_returns = returns.reshape(-1)
         b_values = values.reshape(-1)
