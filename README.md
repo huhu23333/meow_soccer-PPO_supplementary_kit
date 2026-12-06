@@ -1,0 +1,150 @@
+# Soccer 2v2 训练工作区
+
+本仓库在官方 2v2 足球 kit（`kit/`）之上，增加了可配置的 PPO 训练、双队友通信/循环策略训练、
+多对手配组，以及 `.pt -> player.cpp` 导出工具。**`kit/` 保持原样，没有被修改**；
+训练和评测都复用 kit 的 `soccer_env`、协议和 `nnfeat` 特征。
+
+> 更短的一页式说明见 [SUMMARY.md](SUMMARY.md)；规则/提交接口以 [kit/AGENTS.md](kit/AGENTS.md) 和
+> [kit/RULES.md](kit/RULES.md) 为准。
+
+## 目录结构
+
+~~~text
+.
+├── kit/                     # 官方选手包（只读；规则/协议/env/编译/本地对战/提交 CLI）
+├── ep8_bots/                # 第 8 集官方 bot 可执行文件（team* / baseline / midfield / sparring）
+├── ep13_bots/               # 第 13 期官方 bot 可执行文件（ep13_*）
+└── training/
+    ├── config.py            # 唯一参数入口；按“共用 / 仅前馈 PPO / 仅 TBPTT”分区
+    ├── models.py            # 前馈与手写单步循环模型（按名字注册）
+    ├── wrapper.py           # Wrapper（前馈）与 TeamLSTMWrapper（双队友整体 + 消息）
+    ├── opponents.py         # 35 个对手名的解析、外部 bot 进程驱动、协议实现
+    ├── ppo_soccer_ff.py     # 普通 PPO：每名球员独立前馈策略（无 BPTT）
+    ├── ppo_soccer_tbptt.py  # 双队友整体 + 消息通信 + 可选截断 TBPTT
+    └── export_player.py     # .pt -> 可提交的单文件 C++17 player.cpp
+~~~
+
+训练脚本都不接收命令行参数，只读 `training/config.py` 里的 `CONFIG`；所有路径按文件位置解析，
+可以从任意工作目录运行。
+
+## 环境准备
+
+- Python 3.10+、PyTorch、numpy、tensorboard；
+- Linux/Unix（外部 bot 驱动使用 `select`/`subprocess` 管道）；
+- 本地编译/对战/导出需要 g++（C++17）；
+- 首次使用先初始化官方 kit（编译裁判、陪练和 `libsoccer_env`）：
+
+~~~bash
+python kit/build.py --init
+~~~
+
+`ep8_bots/`、`ep13_bots/` 是外部对手程序；只使用 `builtin_*` 对手时不需要它们。
+
+## 快速开始
+
+1. 编辑 `training/config.py`。至少确认：
+   - `num_games` 与 `train_opp_games` 之和相等；
+   - 首次训练/换训练器时把 `resume_from` 置为 `""`；
+   - TBPTT 版本与普通 PPO 版本的检查点格式不同，不要混用 `resume_from`。
+2. 普通 PPO（前馈、每名球员独立策略）：
+
+~~~bash
+python training/ppo_soccer_ff.py
+~~~
+
+3. 双队友整体训练 + 消息/循环策略（可选截断 TBPTT）：
+
+~~~bash
+python training/ppo_soccer_tbptt.py
+~~~
+
+4. 训练产物在 `training/checkpoints/`（文件名见下），TensorBoard 在 `training/runs/`：
+
+~~~bash
+tensorboard --logdir training/runs
+~~~
+
+5. 把检查点导出成可直接提交的 C++：
+
+~~~bash
+python training/export_player.py   --checkpoint training/checkpoints/<xxx>.pt   --out player.cpp --enc f16
+python kit/build.py player.cpp -o build/player
+python kit/play.py player.cpp --preflight
+~~~
+
+提交方式、Token、线上接口见 `kit/AGENTS.md` / `kit/README.md`。
+
+## 配置分区
+
+`training/config.py` 用注释分成三块：
+
+- **共用参数**：实验/seed、`num_games`、`threads`、对手列表与每对手局数、`reward_shaping`、
+  `total_timesteps`、PPO 超参（`learning_rate`、`num_steps`、`gamma`、`gae_lambda`、
+  `num_minibatches`、`update_epochs`、`clip_coef` 等）、评测、日志、检查点；
+- **仅普通 PPO（`ppo_soccer_ff.py`）**：`actor_model`、`critic_model`；
+- **仅 TBPTT（`ppo_soccer_tbptt.py`）**：`player0_model`、`player1_model`、
+  `share_teammate_network`，以及 `use_tbptt`、`sequence_length`、`burn_in`。
+
+## 对手
+
+`training/opponents.py` 开头有完整可复制列表，共 35 个：
+
+| 前缀 | 数量 | 含义 |
+|---|---|---|
+| `builtin_*` | 4 | 走 kit 内置实现（`builtin_roles/baseline/midfield/sparring`），最快，无子进程 |
+| `ep8_*` | 16 | `ep8_bots/` 下的第 8 集 bot：`ep8_team1_a` … `ep8_team6_b`、`ep8_baseline/midfield/sparring`；`ep8_roles` 没有对应可执行文件，复用内置 roles |
+| `ep13_*` | 15 | `ep13_bots/` 下的第 13 期 bot，一份程序同时打两个位置 |
+
+训练时按 `train_opponents` / `train_opp_games` 把 `num_games` 局分给多个对手；
+评测对 `eval_opponents` 里每个对手各打 `eval_games` 局。外部 bot 进程由 Python 侧按
+`kit/RULES.md` 的选手协议驱动，物理仍由 `soccer_env` 计算。
+
+## 模型与包装器
+
+- 前馈模型（`models.py`）：`mlp`、`mlp_shallow`、`linear`；隐藏层宽度写死在模型类里。
+- 循环模型（`models.py`）：`lstm`、`lstm_small`。**不依赖 torch 内置 LSTM/RNN**：
+  只有线性层组成的单步门控单元，`h/c` 由包装器在时间步之间显式传递。
+- `wrapper.py` 的 `Wrapper` 负责前馈策略的前处理/后处理/reset；
+  `TeamLSTMWrapper` 把两名队友的循环状态和互传消息放进同一条序列，训练时以整体做 BPTT。
+- `share_teammate_network=True` 时要求 `player0_model == player1_model`（共享网络实例）；
+  两个模型名不同会直接拒绝运行，需要把 `share_teammate_network` 设为 `False`。
+
+## TBPTT
+
+`ppo_soccer_tbptt.py` 的固定接口和消息流在 `TeamLSTMWrapper` 的 docstring 中说明。关键点：
+
+- `state = (h0, c0, msg0, h1, c1, msg1)`；`done=1` 时自动清零该局状态；
+- 训练时消息由模型隐状态确定性产生（8 维隐向量），下一步喂给队友；
+- `use_tbptt=False`：整个 `num_steps` 一次反传；
+- `use_tbptt=True`：按 `sequence_length` 分段反传，段间 state detach，
+  每段前用 `burn_in` 步无梯度重建状态（`burn_in=0` 时非首段冷启动）；
+- BPTT minibatch 按“局”划分，要求 `num_games % num_minibatches == 0`；
+- 导出到 C++ 时，单进程协议只有 1 字节 `MSG`，生成器会把 8 维消息近似成 8 个符号位。
+
+## 检查点与续训
+
+- 普通 PPO：`training/checkpoints/<exp_name>_iterNNNNNNN.pt`；
+- TBPTT：`training/checkpoints/<exp_name>_lstm_iterNNNNNNN.pt`；
+- 两个训练器格式不同：把 TBPTT 的 `resume_from` 指向普通 PPO 检查点会明确报错；
+- 续训恢复模型/优化器/轮数/global_step；不恢复环境、随机数状态；TBPTT 续训时
+  LSTM 状态和消息从零开始（环境重新开局），属于统计上继续而不是逐位继续；
+- `training/runs`、`training/checkpoints`、`__pycache__`、`build` 已在 `.gitignore` 中。
+
+## 导出 player.cpp
+
+`training/export_player.py` 支持：
+
+- 前馈 Wrapper：`mlp` / `mlp_shallow` / `linear`（只导出 actor，跳过 critic）；
+- TeamLSTMWrapper：`lstm` / `lstm_small`（共享或分开网络均可；跳过 critic）；
+- 权重先量化为 `i8` / `f16` / `f32`，再按 **20 bit/UTF-8 字符**编码；
+- 自动检查提交上限（262,144 字符 / 1 MiB UTF-8），超限会报错并建议 `--enc i8/f16`；
+- 生成源码内联 `nnfeat.hpp`，包含协议主循环和动作解码，可直接提交。
+
+**只适配上述内置模型/包装器**；自定义模型、自定义包装器，或改过
+preprocess/postprocess/消息语义的包装器，需要自行实现转换（权重编码/解码代码可复用）。
+更详细的可自定义点见 [SUMMARY.md](SUMMARY.md)。
+
+## License
+
+本仓库新增代码以 MIT 许可发布，见 [LICENSE](LICENSE)。官方 `kit/` 自带
+[kit/LICENSE](kit/LICENSE)（同为 MIT）。

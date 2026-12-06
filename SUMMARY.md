@@ -1,0 +1,64 @@
+# 项目简短说明：在官方 kit 之上增加了什么
+
+本仓库不是官方 kit 的替代品，而是把官方 `kit/` 当作环境/规则/协议层，在 `training/` 里增加了一套
+可配置的强化学习训练与导出流程。**`kit/` 未被修改**；训练、评测、导出都复用它。
+
+更完整的使用说明见 [README.md](README.md)。
+
+## 一、相对官方 kit 增加的功能
+
+| 功能 | 位置 | 说明 |
+|---|---|---|
+| 配置化训练入口 | `training/config.py` | 全部参数集中在一个 dataclass，训练脚本不接收命令行参数；配置按“共用 / 仅前馈 PPO / 仅 TBPTT”分区 |
+| 普通 PPO 训练 | `training/ppo_soccer_ff.py` | 每名球员独立使用前馈策略；支持多对手、TensorBoard、周期评测、检查点/续训 |
+| 双队友整体训练 | `training/ppo_soccer_tbptt.py` | 两名队友的循环状态和互传消息放在同一条序列里做 BPTT，而不是当成两个独立球员 |
+| 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
+| 包装器抽象 | `training/wrapper.py` | `Wrapper`（前馈）与 `TeamLSTMWrapper`（双队友 + 消息）；约定前处理/后处理/reset 和固定输出键 |
+| 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`burn_in` 可配置；段间 state detach，段前无梯度预热 |
+| 35 个对手的统一配组 | `training/opponents.py` | `builtin_*`（4，内置）、`ep8_*`（16，`ep8_bots/`）、`ep13_*`（15，`ep13_bots/`）；自动解析、外部 bot 进程协议驱动 |
+| 多对手训练/评测 | `training/config.py` | `train_opponents/train_opp_games` 按局分配；`eval_opponents` 每个对手各打 `eval_games` 局，TB 里同一指标按对手叠线 |
+| 检查点与续训 | `training/*.py` | 保存模型/优化器/轮数/global_step；普通 PPO 与 TBPTT 检查点分开命名、互不混用 |
+| pt → cpp 导出 | `training/export_player.py` | 把内置训练器的 `.pt` 转成可提交的单文件 C++17；权重按 **20 bit/UTF-8 字符**编码，自动检查源码上限 |
+
+官方 kit 仍然负责：物理/裁判（`soccer.hpp`、`arena_soccer`）、`soccer_env` 批量环境、
+`nnfeat` 特征、选手协议、官方 bot、本地对战 `play.py`、提交 `rank_cli.py`。
+
+## 二、可以自定义的部分
+
+| 想改什么 | 改哪里 | 说明 |
+|---|---|---|
+| 训练超参/局数/对手/评测/日志/检查点 | `training/config.py` | 唯一参数入口；注意共用参数与两个脚本专属参数的分区 |
+| 前馈网络结构 | `training/models.py` | 在 `MODEL_CLASSES` 注册新模型；`actor_model/critic_model` 选名字；隐藏层宽度写死在模型类里 |
+| 循环网络结构 | `training/models.py` | 在 `RECURRENT_MODEL_CLASSES` 注册单步模型；需提供 `HIDDEN` 和 `forward(x, (h,c)) -> (logits, value, msg, 新 state)`；时间步状态由包装器传递 |
+| 前处理/后处理/reset | `training/wrapper.py` | `preprocess`、`postprocess`、`reset` 可改；训练器只依赖 `act/evaluate/value/deterministic_action` 的固定输出键 |
+| 队友消息的语义/形式 | `training/wrapper.py` | 当前是 8 维确定性隐向量；可改为离散消息、接入 env msg 通道等，但要保持 `state`/接口契约 |
+| 对手列表与解析 | `training/opponents.py` | 增删对手名/程序路径；外部 bot 仍按 `kit/RULES.md` 协议执行，不修改 kit |
+| 奖励塑形/评测指标 | `training/ppo_soccer_ff.py` / `training/ppo_soccer_tbptt.py` | 环境奖励塑形系数在 config；指标列表 `EVAL_TB_METRICS` 和评测统计可扩展 |
+| TBPTT 分段策略 | `training/config.py` | `use_tbptt`、`sequence_length`、`burn_in`；改 `num_steps` 会同时影响 rollout 长度和 BPTT 上限 |
+| 自定义包装器导出 | `training/export_player.py` | 内置模型/包装器已适配；自定义包装器需自行实现转换，20 bit/字符的编码/解码代码可复用 |
+
+## 三、使用边界/注意事项
+
+- **kit 不改**：所有新功能都在 `training/`；不要为了训练去改 `kit/`，否则线上裁判/本地评测可能不一致。
+- **对手依赖**：`ep8_*` 需要 `ep8_bots/`，`ep13_*` 需要 `ep13_bots/`；只用 `builtin_*` 时不需要外部 bot 文件。
+  `ep8_roles` 没有对应可执行文件，复用内置 roles。
+- **共享网络约束**：`share_teammate_network=True` 时必须 `player0_model == player1_model`；
+  想分别建两个网络请设为 `False`（同名也可以建两套独立权重）。
+- **TBPTT 导出近似**：训练消息是连续的，单进程协议只有 1 字节 `MSG`，导出器用 8 个符号位近似；
+  如需严格一致，需要把训练消息改成离散/符号消息或自定义导出。
+- **检查点格式**：普通 PPO 与 TBPTT 的 `.pt` 不通用，`resume_from` 不要混指；
+  TBPTT 续训不恢复 LSTM/消息状态（环境重新开局）。
+- **提交上限**：262,144 Unicode 字符 / 1 MiB UTF-8；默认 `f16` 编码下 TBPTT 双网络通常可放入，
+  `f32` 可能超限；导出脚本会报错并建议 `i8/f16`。
+
+## 四、最短使用路径
+
+~~~bash
+python kit/build.py --init                     # 官方 kit 初始化
+# 编辑 training/config.py：resume_from=""、num_games 与 train_opp_games 对齐
+python training/ppo_soccer_ff.py               # 或 ppo_soccer_tbptt.py
+python training/export_player.py \
+  --checkpoint training/checkpoints/<xxx>.pt --out player.cpp --enc f16
+python kit/build.py player.cpp -o build/player
+python kit/play.py player.cpp --preflight
+~~~
