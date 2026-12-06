@@ -7,7 +7,7 @@
 - 续训不恢复随机数状态：config 未修改时，权重、优化器状态、LR / 步数进度等与不中断训练在统计上
   一致，但随机序列不同，不保证逐位一致。
 - 训练时按 train_opponents / train_opp_games 把 num_games 局分配给多个对手（局数之和须等于 num_games）。
-- 对手名可选用内置陪练 roles / baseline / midfield / sparring、bots/ 下的第 8 集队伍
+- 对手名可选用内置陪练 roles / baseline / midfield / sparring、ep8_bots/ 下的第 8 集队伍
   （如 team1_a，同前缀 <name> 与 <name>.partner 成队）、ep13_bots/ 下的第 13 期 bot
   （如 ep13_astra，一份程序同时打两个位置）；评测同样适用。
 - Actor / Critic 模型定义在 training/models.py；前处理 / 后处理 / reset 在 training/wrapper.py 的 Wrapper
@@ -127,7 +127,7 @@ def decode_actions(action):
 class SoccerVecEnv:
     """把 SoccerEnv（每局 4 名球员）包装成 cleanrl 风格的向量环境：只控制 A 队 2 名球员。
 
-    每局 B 队既可以是 env 内置陪练（最快），也可以是 bots/ 下的外部队伍：外部队伍由 Python 侧
+    每局 B 队既可以是 env 内置陪练（最快），也可以是 ep8_bots/ 下的外部队伍：外部队伍由 Python 侧
     按 kit/RULES.md 的选手协议驱动两个 bot 进程，局面从 env.raw() 取，动作用 env.step_raw() 送回，
     物理仍由 kit 的 soccer_env 计算。
     """

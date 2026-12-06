@@ -10,7 +10,7 @@
      "ep13_baseline", "ep13_midfield", "ep13_sparring"]
 
 - 前 4 个是内置 bot：由 kit/train/envlib.cpp 编进 libsoccer_env 内部实现（最快，无子进程）。
-- team* 是 bots/ 下的第 8 集官方 AI 可执行文件，按“同前缀主程序 + .partner”成队，不拆散：
+- team* 是 ep8_bots/ 下的第 8 集官方 AI 可执行文件，按“同前缀主程序 + .partner”成队，不拆散：
   主程序控制 B 队 0 号（IDX 0），.partner 控制 1 号（IDX 1）；没有 .partner 的队伍（team3_b、team5_a）
   两个位置都用主程序。
 - ep13_* 是 ep13_bots/ 下的第 13 期官方 bot：一份程序同时打两个位置，B 队 0/1 号都用同一个
@@ -37,12 +37,12 @@ if str(TRAIN) not in sys.path:
 
 from soccer_env import BUILTIN, BUILTIN_ALIAS  # noqa: E402
 
-BOTS_DIR = ROOT / "bots"
+EP8_DIR = ROOT / "ep8_bots"
 EP13_DIR = ROOT / "ep13_bots"
 
 BUILTIN_OPPONENTS = ("roles", "baseline", "midfield", "sparring")
 
-# 队伍名 -> (B 队 0 号程序, B 队 1 号程序)；程序名相对于 bots/；None 表示用主程序兼任
+# 队伍名 -> (B 队 0 号程序, B 队 1 号程序)；程序名相对于 ep8_bots/；None 表示用主程序兼任
 TEAM_FILES = {
     "team1_a": ("team1_a", "team1_a.partner"),
     "team1_b": ("team1_b", "team1_b.partner"),
@@ -109,14 +109,14 @@ def resolve_opponent(name: str) -> OpponentSpec:
         return OpponentSpec(name=name, builtin=name, exes=None)
     if name in TEAM_FILES:
         main, partner = TEAM_FILES[name]
-        exes = (str(BOTS_DIR / main), str(BOTS_DIR / (partner or main)))
+        exes = (str(EP8_DIR / main), str(EP8_DIR / (partner or main)))
     elif name in EP13_FILES:
         exe = str(EP13_DIR / EP13_FILES[name])
         exes = (exe, exe)  # 一份程序同时打两个位置
     else:
         raise SystemExit(
             f"未知对手 {name!r}。支持的内置对手：{list(BUILTIN_OPPONENTS)}；"
-            f"支持的 bots 队伍：{list(TEAM_FILES)}；支持的 ep13 bot：{list(EP13_FILES)}"
+            f"支持的第 8 集队伍（ep8_bots/）：{list(TEAM_FILES)}；支持的 ep13 bot：{list(EP13_FILES)}"
         )
     for path in exes:
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):

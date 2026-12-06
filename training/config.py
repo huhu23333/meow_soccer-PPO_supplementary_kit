@@ -47,7 +47,7 @@ class Config:
         "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
         "ep13_baseline", "ep13_midfield", "ep13_sparring",
     ])
-    """训练对手列表：全部 31 个（4 个内置 bot + bots/ 下 12 支第 8 集队伍 + ep13_bots 的 15 份第 13 期 bot），
+    """训练对手列表：全部 31 个（4 个内置 bot + ep8_bots/ 下 12 支第 8 集队伍 + ep13_bots 的 15 份第 13 期 bot），
     与 train_opp_games 一一对应。完整可复制列表与文件映射见 training/opponents.py 开头。"""
     train_opp_games: list[int] = field(default_factory=lambda: [4] * 31)
     """每个训练对手分到多少局；各局数之和必须等于 num_games（当前 31 × 4 = 124）"""
@@ -93,7 +93,7 @@ class Config:
         "ep13_ctl-astra", "ep13_ctl-neon", "ep13_ctl-deepseek",
         "ep13_baseline", "ep13_midfield", "ep13_sparring",
     ])
-    """评测对手列表：全部 31 个（4 个内置 bot + bots/ 下 12 支第 8 集队伍 + ep13_bots 的 15 份第 13 期 bot）。
+    """评测对手列表：全部 31 个（4 个内置 bot + ep8_bots/ 下 12 支第 8 集队伍 + ep13_bots 的 15 份第 13 期 bot）。
     每个对手各打 eval_games 局，TensorBoard 里同一指标按对手叠线。"""
     eval_seed: int = 1001
     """评测使用的固定种子（每次评测相同，便于横向对比）"""
