@@ -17,7 +17,7 @@
 | 手写循环单元 | `training/models.py` | `lstm` / `lstm_small` 不用 torch 内置 LSTM/RNN，只由线性层组成单步门控；时间步状态由包装器传递 |
 | Critic 独立配置 | `training/config.py` + `training/wrapper.py` | BPTT 的 Critic 从 Actor 中拆出，`critic0_model/critic1_model` 分别配置，`share_teammate_critic` 控制是否共用；value 取两个 Critic 平均 |
 | 包装器抽象 | `training/wrapper.py` | `Wrapper`（前馈）与 `TeamLSTMWrapper`（双队友 + 消息）；约定前处理/后处理/reset 和固定输出键 |
-| 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in` 可配置；段间 state detach，段前无梯度预热；重叠段按覆盖次数分摊 loss 权重；开头若干步可逐起步分块 |
+| 截断 TBPTT | `training/config.py` + `training/ppo_soccer_tbptt.py` | `use_tbptt`、`sequence_length`、`chunk_stride`、`initial_steps`、`burn_in` 可配置；段间 state detach，从预热起点的采样状态无梯度重放；重叠段按覆盖次数分摊 loss 权重；开头若干步可逐起步分块 |
 | 35 个对手的统一配组 | `training/opponents.py` | `builtin_*`（4，内置）、`ep8_*`（16，`ep8_bots/`）、`ep13_*`（15，`ep13_bots/`）；自动解析、外部 bot 进程协议驱动 |
 | 多对手训练/评测 | `training/config.py` | `train_opponents/train_opp_games` 按局分配；`eval_opponents` 每个对手各打 `eval_games` 局，TB 里同一指标按对手叠线 |
 | 检查点与续训 | `training/*.py` | 保存模型/优化器/轮数/global_step；普通 PPO 与 TBPTT 检查点分开命名、互不混用 |
@@ -43,14 +43,13 @@
 ## 三、使用边界/注意事项
 
 - **kit 不改**：所有新功能都在 `training/`；不要为了训练去改 `kit/`，否则线上裁判/本地评测可能不一致。
-- **对手依赖**：`ep8_*` 需要 `ep8_bots/`，`ep13_*` 需要 `ep13_bots/`；只用 `builtin_*` 时不需要外部 bot 文件。
+- **对手依赖**：`ep8_*` 使用 `ep8_bots/`，`ep13_*` 使用 `ep13_bots/`，随仓库提供的可执行程序面向 Linux x86-64。内置对手使用本机环境库。
   `ep8_roles` 没有对应可执行文件，复用内置 roles。
 - **共享网络约束**：`share_teammate_network=True` 时必须 `player0_model == player1_model` 且
   `player0_msg_dim == player1_msg_dim`；`share_teammate_critic=True` 时必须
   `critic0_model == critic1_model` 且消息维度相同；想分别建两个网络请设为 `False`。
 - **TBPTT 检查点格式**：统一模型接口后新版 TBPTT 检查点为 format 3，旧版（Critic 在 Actor 内/旧模型键）不再兼容。
-- **TBPTT 导出近似**：训练消息是连续的，单进程协议只有 1 字节 `MSG`，导出器用 8 个符号位近似；
-  如需严格一致，需要把训练消息改成离散/符号消息或自定义导出。
+- **TBPTT 比赛消息**：策略训练使用连续消息。可导出的双向 8 维 LSTM 在确定性评测和 C++ 推理时，都用官方 `MSG` 的 8 个符号位。
 - **检查点格式**：普通 PPO 与 TBPTT 的 `.pt` 不通用，`resume_from` 不要混指；
   TBPTT 续训不恢复 Actor/Critic 的状态/消息（无状态模型没有状态；环境重新开局）。
 - **导出组合**：普通 PPO 目前自动导出前馈 actor，TBPTT 自动导出 LSTM actor；

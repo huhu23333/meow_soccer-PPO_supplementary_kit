@@ -19,6 +19,7 @@
     ├── models.py            # 前馈与手写单步循环模型（按名字注册）
     ├── wrapper.py           # Wrapper（前馈）与 TeamLSTMWrapper（双队友整体 + 消息）
     ├── opponents.py         # 35 个对手名的解析、外部 bot 进程驱动、协议实现
+    ├── checkpoint_io.py     # 检查点与导出文件的原子写入
     ├── ppo_soccer_ff.py     # 普通 PPO：每名球员独立前馈策略（无 BPTT）
     ├── ppo_soccer_tbptt.py  # 双队友整体 + 消息通信 + 可选截断 TBPTT
     └── export_player.py     # .pt -> 可提交的单文件 C++17 player.cpp
@@ -30,7 +31,7 @@
 ## 环境准备
 
 - Python 3.10+、PyTorch、numpy、tensorboard；
-- Linux/Unix（外部 bot 驱动使用 `select`/`subprocess` 管道）；
+- 仓库自带的 `ep8_*` 和 `ep13_*` 外部陪练是 Linux x86-64 可执行程序，内置对手直接使用本机编译的环境库；
 - 本地编译/对战/导出需要 g++（C++17）；
 - 首次使用先初始化官方 kit（编译裁判、陪练和 `libsoccer_env`）：
 
@@ -38,7 +39,11 @@
 python kit/build.py --init
 ~~~
 
-`ep8_bots/`、`ep13_bots/` 是外部对手程序；只使用 `builtin_*` 对手时不需要它们。
+初始化后可从仓库根目录运行模板回归测试。
+
+~~~bash
+python3 -m unittest discover -s training/tests -v
+~~~
 
 ## 快速开始
 
@@ -120,8 +125,8 @@ python kit/play.py player.cpp --preflight
   - 无状态模型放进 TBPTT：`STATE_SIZES = []`，状态列表不占槽位，只看当前输入；
   - 有状态模型放进普通 PPO：普通 PPO 每次传空状态列表，模型从固定零状态开始；
   - Critic/普通 PPO 不需要消息：msg 为空张量，不会被使用。
-- `player0_msg_dim` 表示 0 号球员发给 1 号和两名 Critic 的消息维度；`player1_msg_dim` 表示
-  1 号球员发给 0 号和两名 Critic 的消息维度。维度为 0 表示该方向不通信。
+- `player0_msg_dim` 表示 0 号球员发给 1 号 Actor 和 1 号 Critic 的消息维度；`player1_msg_dim` 表示
+  1 号球员发给 0 号 Actor 和 0 号 Critic 的消息维度。维度为 0 表示该方向不通信。
   两个方向可以不同，非零时输入维度分别为 `48 + player1_msg_dim` 与 `48 + player0_msg_dim`。
 - 普通 PPO 的 `Wrapper` 不维护跨步状态；TBPTT 的 `TeamLSTMWrapper` 按各模型 `STATE_SIZES` 和
   非零消息槽位构造状态列表，统一处理清零、按局索引、burn-in 重放和 BPTT。
@@ -147,13 +152,13 @@ python kit/play.py player.cpp --preflight
   - 存在循环状态或消息环时，保留用户配置的 `sequence_length`、`chunk_stride`、`initial_steps`、`burn_in`；
 - `use_tbptt=False`：整个 `num_steps` 一次反传；
 - `use_tbptt=True`：按 `sequence_length` 长度、`chunk_stride` 步长分段反传，段间 state detach，
-  每段前用 `burn_in` 步无梯度重建状态（`burn_in=0` 时非首段冷启动）；
-  `chunk_stride` 默认等于 `sequence_length`；小于该值时相邻段重叠，重叠步按覆盖次数分摊 loss 权重；
+  训练器保存预热起点的采样状态。`burn_in=0` 时直接使用该段起点的采样状态；大于 0 时先用当前网络无梯度重放前 `burn_in` 步。
+  `chunk_stride` 等于 `sequence_length` 时各段首尾相接；小于该值时相邻段重叠，重叠步按覆盖次数分摊 loss 权重；
   要求 `1 <= chunk_stride <= sequence_length`；
 - `initial_steps`：前若干步每一步都作为段起点，不按 `chunk_stride` 跨步，用于加强初始状态附近的分段覆盖；
-  要求 `0 <= initial_steps <= num_steps`，默认 0；
+  要求 `0 <= initial_steps <= num_steps`，设为 0 可关闭开头的密集分段；
 - BPTT minibatch 按“局”划分，要求 `num_games % num_minibatches == 0`；
-- 导出到 C++ 时，单进程协议只有 1 字节 `MSG`，默认 8 维消息会近似成 8 个符号位；
+- 训练时使用连续消息。双向各 8 维的内置 LSTM 在确定性评测和 C++ 导出中都使用 1 字节 `MSG`，每一位表示一维消息的符号；
   `player0_msg_dim` / `player1_msg_dim` 取 8 以外数值时，当前不自动导出，需要自行实现转换。
 
 ## 检查点与续训
@@ -161,8 +166,8 @@ python kit/play.py player.cpp --preflight
 - 普通 PPO：`training/checkpoints/<exp_name>_iterNNNNNNN.pt`；
 - TBPTT：`training/checkpoints/<exp_name>_lstm_iterNNNNNNN.pt`；
 - 两个训练器格式不同：把 TBPTT 的 `resume_from` 指向普通 PPO 检查点会明确报错；
-- 续训恢复模型/优化器/轮数/global_step；不恢复环境、随机数状态；TBPTT 续训时
-  Actor/Critic 状态和消息从零开始（环境重新开局），属于统计上继续，逐位结果会与不中断训练不同；
+- 续训恢复模型、优化器、轮数和 `global_step`。改变并行局数或 rollout 长度后，从已有 `global_step` 计算剩余的完整批次和学习率进度。
+- 续训从开球重新开始，环境、动作和洗牌种子由 `seed` 与断点的 `global_step` 派生。同一断点可复现，不同断点使用不同采样流；TBPTT 的 Actor/Critic 状态和消息从零开始。
 - TBPTT 新版检查点使用统一模型接口（format 3），**旧版 TBPTT 检查点不再兼容**，
   需要重新训练；普通 PPO 与 TBPTT 检查点也互不通用；
 - `training/runs`、`training/checkpoints`、`__pycache__`、`build` 已在 `.gitignore` 中。

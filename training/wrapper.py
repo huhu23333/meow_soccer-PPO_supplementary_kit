@@ -62,8 +62,8 @@ class Wrapper(nn.Module):
     # ---------------- 前处理 ----------------
     def preprocess(self, obs, device=None):
         """obs（numpy 或 tensor）-> 模型输入 tensor。当前直接转 float32；可在此拼更多特征/维护历史。"""
-        if isinstance(obs, torch.Tensor):
-            return obs.to(dtype=torch.float32)
+        if device is None:
+            device = next(self.parameters()).device
         return torch.as_tensor(obs, dtype=torch.float32, device=device)
 
     # ---------------- 后处理 ----------------
@@ -293,10 +293,12 @@ class TeamLSTMWrapper(nn.Module):
 
     def initial_state(self, num_games: int, device=None):
         """按各模型 STATE_SIZES 和非零消息槽位构造零状态列表。"""
+        if device is None:
+            device = next(self.parameters()).device
         return tuple(torch.zeros(num_games, size, device=device) for size in self._state_sizes)
 
     def zero_state(self, state):
-        """返回形状相同的全零 state（TBPTT 非首段冷启动用）。"""
+        """返回形状相同的全零 state。"""
         return tuple(torch.zeros_like(t) for t in state)
 
     def advance_state(self, obs_seq, done_seq, state):
@@ -317,14 +319,16 @@ class TeamLSTMWrapper(nn.Module):
     # ---------------- 前处理 ----------------
     def preprocess(self, obs_pair, device=None):
         """obs_pair（numpy 或 tensor，(G,2,OBS_DIM)）-> float32 tensor。"""
-        if isinstance(obs_pair, torch.Tensor):
-            return obs_pair.to(dtype=torch.float32)
+        if device is None:
+            device = next(self.parameters()).device
         return torch.as_tensor(obs_pair, dtype=torch.float32, device=device)
 
     def _reset_on_done(self, state, done, device):
         """episode 结束时把该局的 Actor/Critic 状态和消息清零，和环境的自动重开同步。"""
-        done_t = done if torch.is_tensor(done) else torch.as_tensor(done, dtype=torch.float32, device=device)
-        keep = 1.0 - done_t.to(device=device, dtype=torch.float32).view(-1, 1)
+        if not state:
+            return ()
+        done_t = torch.as_tensor(done, dtype=torch.float32, device=device)
+        keep = 1.0 - done_t.view(-1, 1)
         return tuple(t * keep for t in state)
 
     def _forward(self, obs_pair, done, state):
@@ -415,21 +419,12 @@ class TeamLSTMWrapper(nn.Module):
             T, G = obs_seq.shape[0], obs_seq.shape[1]
             obs_flat = obs_seq.reshape(T * G, 2, OBS_DIM)
             action_flat = action_seq.reshape(T * G, 2, 2)
-            x0, x1 = obs_flat[:, 0], obs_flat[:, 1]
-            net0 = self.models[self._player_indices[0]]
-            net1 = self.models[self._player_indices[1]]
-            critic0 = self.critics[self._critic_indices[0]]
-            critic1 = self.critics[self._critic_indices[1]]
-            logits0, _, _ = net0(x0, [])
-            logits1, _, _ = net1(x1, [])
-            value0, _, _ = critic0(x0, [])
-            value1, _, _ = critic1(x1, [])
-            out = self.postprocess({"logits0": logits0, "logits1": logits1}, action_flat)
-            value = 0.5 * (value0.flatten() + value1.flatten())
+            raw = self._forward(obs_flat, done_seq.reshape(-1), state)
+            out = self.postprocess(raw, action_flat)
             return {
                 "logprob": out["logprob"].reshape(T, G),
                 "entropy": out["entropy"].reshape(T, G),
-                "value": value.reshape(T, G),
+                "value": raw["value"].reshape(T, G),
             }
 
         logprobs, entropies, values = [], [], []
@@ -445,7 +440,7 @@ class TeamLSTMWrapper(nn.Module):
     def value(self, obs_pair, done, state, device=None):
         return self._forward(obs_pair, done, state)["value"]
 
-    def deterministic_action(self, obs_pair, done, state, device=None):
+    def deterministic_action(self, obs_pair, done, state, device=None, *, protocol_messages=False):
         raw = self._forward(obs_pair, done, state)
         action = torch.stack(
             [
@@ -454,7 +449,13 @@ class TeamLSTMWrapper(nn.Module):
             ],
             dim=1,
         )
-        return action, raw["state"]
+        state = raw["state"]
+        if protocol_messages:
+            # 导出器用每一位表示一维消息的符号，首次观测仍由 initial_state 提供全零。
+            if self._msg0_dim != MSG_DIM or self._msg1_dim != MSG_DIM:
+                raise ValueError("协议评测要求两个方向各有 8 维消息")
+            state = (*state[:-2], *(torch.where(m >= 0, 1.0, -1.0) for m in state[-2:]))
+        return action, state
 
     # ---------------- 与环境同步的 reset ----------------
     def reset(self):

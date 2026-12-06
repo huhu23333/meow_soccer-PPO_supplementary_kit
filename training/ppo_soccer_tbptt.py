@@ -32,18 +32,18 @@
   initial_steps 指定的开头步数按步长 1 启动分块；
 - 训练器读取 wrapper.bptt_horizon()：返回 0 时使用整段展平计算，返回有限值时收紧分段长度、步长、
   burn-in 与开头密集段，返回 None 时保留用户配置；
-- 每轮迭代的 global_step 按 2 * num_games 累加（与 config 里 total_timesteps 的口径一致）；
+- 每个环境步的 global_step 增加 2 * num_games（与 config 里 total_timesteps 的口径一致）；
 - 续训只恢复模型 / 优化器 / 轮数，不恢复环境、Actor/Critic 的状态和消息（环境重新开局，状态清零）；
-- 目前消息只在训练/评测进程内部传递，还没有导出成 C++ player 之间的协议消息。
+- 两个可导出的 LSTM Actor 均使用 8 维消息时，确定性评测按 C++ 选手的一字节符号消息回传。
 """
 from __future__ import annotations
 
-import os
-import random
 import sys
 import time
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import asdict
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
@@ -56,9 +56,17 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from config import CONFIG, Config  # noqa: E402
-from opponents import resolve_opponent  # noqa: E402
-from ppo_soccer_ff import EVAL_TB_METRICS, SoccerVecEnv, resolve_path  # noqa: E402
+from checkpoint_io import atomic_output, read_checkpoint  # noqa: E402
+from config import CONFIG, Config, validate_common_config  # noqa: E402
+from models import MSG_DIM  # noqa: E402
+from ppo_soccer_ff import (  # noqa: E402
+    EVAL_TB_METRICS,
+    SoccerVecEnv,
+    evaluate_games,
+    remaining_iterations,
+    resolve_path,
+    seed_training,
+)
 from soccer_env import OBS_DIM  # noqa: E402
 from wrapper import TeamLSTMWrapper  # noqa: E402
 
@@ -66,6 +74,11 @@ LSTM_CHECKPOINT_FORMAT = 3
 
 
 def validate_config(cfg: Config) -> None:
+    validate_common_config(cfg)
+    for name in ("player0_msg_dim", "player1_msg_dim"):
+        value = getattr(cfg, name)
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < 0:
+            raise SystemExit(f"{name} 必须是非负整数")
     if cfg.share_teammate_network and cfg.player0_model != cfg.player1_model:
         raise SystemExit(
             "share_teammate_network=True 时要求 player0_model == player1_model；"
@@ -78,10 +91,6 @@ def validate_config(cfg: Config) -> None:
             f"当前 critic0_model={cfg.critic0_model!r} != critic1_model={cfg.critic1_model!r}。"
             "要分别使用两个 Critic，请把 share_teammate_critic 改为 False。"
         )
-    if cfg.player0_msg_dim < 0 or cfg.player1_msg_dim < 0:
-        raise SystemExit(
-            f"消息维度必须非负，当前 player0_msg_dim={cfg.player0_msg_dim}, player1_msg_dim={cfg.player1_msg_dim}"
-        )
     if cfg.share_teammate_network and cfg.player0_model == cfg.player1_model and cfg.player0_msg_dim != cfg.player1_msg_dim:
         raise SystemExit(
             "共享 Actor 要求 player0_msg_dim == player1_msg_dim，当前 "
@@ -92,15 +101,13 @@ def validate_config(cfg: Config) -> None:
             "共享 Critic 要求 player0_msg_dim == player1_msg_dim，当前 "
             f"{cfg.player0_msg_dim} != {cfg.player1_msg_dim}；请改为分别建网络或统一消息维度。"
         )
-    if len(cfg.train_opponents) != len(cfg.train_opp_games):
-        raise SystemExit("train_opponents 与 train_opp_games 长度不一致")
-    if sum(int(x) for x in cfg.train_opp_games) != cfg.num_games:
-        raise SystemExit(f"train_opp_games 之和必须等于 num_games={cfg.num_games}")
-    if cfg.num_minibatches <= 0 or cfg.num_games % cfg.num_minibatches != 0:
+    if cfg.num_games % cfg.num_minibatches != 0:
         raise SystemExit("BPTT 按局分 minibatch，num_games 必须能被 num_minibatches 整除")
-    if cfg.num_steps <= 0:
-        raise SystemExit("num_steps 必须大于 0")
     if cfg.use_tbptt:
+        for name in ("sequence_length", "chunk_stride", "initial_steps", "burn_in"):
+            value = getattr(cfg, name)
+            if isinstance(value, bool) or not isinstance(value, Integral):
+                raise SystemExit(f"{name} 必须是整数")
         if not (1 <= cfg.sequence_length <= cfg.num_steps):
             raise SystemExit(
                 f"use_tbptt=True 时要求 1 <= sequence_length <= num_steps，当前 {cfg.sequence_length} / {cfg.num_steps}"
@@ -116,8 +123,6 @@ def validate_config(cfg: Config) -> None:
             )
         if not (0 <= cfg.burn_in <= cfg.num_steps):
             raise SystemExit(f"use_tbptt=True 时要求 0 <= burn_in <= num_steps，当前 {cfg.burn_in}")
-    for name in list(cfg.train_opponents) + list(cfg.eval_opponents):
-        resolve_opponent(name)
 
 
 def checkpoint_path(cfg: Config, iteration: int) -> Path:
@@ -151,15 +156,13 @@ def save_checkpoint(
         "optimizer": optimizer.state_dict(),
         "avg_returns": [float(x) for x in avg_returns],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    torch.save(checkpoint, tmp_path)
-    os.replace(tmp_path, path)
+    with atomic_output(path) as stream:
+        torch.save(checkpoint, stream)
     print(f"[checkpoint] iter={iteration} global_step={global_step} -> {path}", flush=True)
 
 
 def load_checkpoint(path: Path) -> dict:
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint = read_checkpoint(path)
     if checkpoint.get("format_version") != LSTM_CHECKPOINT_FORMAT:
         raise SystemExit(
             f"检查点格式不匹配（{checkpoint.get('format_version')} != {LSTM_CHECKPOINT_FORMAT}）："
@@ -175,44 +178,26 @@ def _evaluate_opponent(
     wrapper: TeamLSTMWrapper, cfg: Config, device: torch.device, opponent: str
 ) -> dict:
     """用固定种子与指定对手打 cfg.eval_games 局，两名队友按确定性动作行动。"""
-    n = cfg.eval_games
-    env = SoccerVecEnv(n, cfg.eval_seed, cfg.threads, [opponent], [n], shaping=0.0)
+    protocol_options = {}
+    if cfg.player0_msg_dim == cfg.player1_msg_dim == MSG_DIM and {cfg.player0_model, cfg.player1_model} <= {
+        "lstm", "lstm_small"
+    }:
+        protocol_options["protocol_messages"] = True
+
+    def choose_action(obs_pair, done):
+        nonlocal state
+        action, state = wrapper.deterministic_action(
+            obs_pair, done, state, device=device, **protocol_options
+        )
+        return action.cpu().numpy()
+
+    was_training = wrapper.training
+    wrapper.eval()
     try:
-        seeds = np.array([cfg.eval_seed + g // 2 for g in range(n)], dtype=np.int64)
-        first_kicks = np.array([g & 1 for g in range(n)], dtype=np.int32)
-        env.reset_episodes(seeds, first_kicks)
-        state = wrapper.initial_state(n, device)
-        done = np.zeros(n, dtype=np.float32)
-        for _ in range(10000):
-            action, state = wrapper.deterministic_action(env.obs, done, state, device=device)
-            _, _, done_all, _ = env.step(action.reshape(-1, 2).cpu().numpy())
-            done = done_all.reshape(n, 2)[:, 0].astype(np.float32)
-            if done.any():
-                score = env.last_score
-                break
-        else:
-            raise RuntimeError(f"评测对局（vs {opponent}）未在 10000 步内结束")
+        state = wrapper.initial_state(cfg.eval_games, device)
+        return evaluate_games(cfg, opponent, choose_action)
     finally:
-        env.close()
-    goals_for = int(score[:, 0].sum())
-    goals_against = int(score[:, 1].sum())
-    wins = int((score[:, 0] > score[:, 1]).sum())
-    draws = int((score[:, 0] == score[:, 1]).sum())
-    losses = n - wins - draws
-    return {
-        "games": n,
-        "wins": wins,
-        "draws": draws,
-        "losses": losses,
-        "win_rate": wins / n,
-        "draw_rate": draws / n,
-        "loss_rate": losses / n,
-        "goals_for": goals_for,
-        "goals_against": goals_against,
-        "goals_for_per_game": goals_for / n,
-        "goals_against_per_game": goals_against / n,
-        "goal_diff_per_game": (goals_for - goals_against) / n,
-    }
+        wrapper.train(was_training)
 
 
 @torch.no_grad()
@@ -221,15 +206,15 @@ def evaluate(wrapper: TeamLSTMWrapper, cfg: Config, device: torch.device) -> dic
 
 
 def run(cfg: Config = CONFIG) -> None:
+    with ExitStack() as resources:
+        _train(cfg, resources)
+
+
+def _train(cfg: Config, resources: ExitStack) -> None:
     validate_config(cfg)
     device = torch.device("cuda" if cfg.cuda and torch.cuda.is_available() else "cpu")
     print(f"[device] {device}", flush=True)
 
-    random.seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(cfg.seed)
     torch.backends.cudnn.deterministic = cfg.torch_deterministic
     torch.set_num_threads(cfg.threads)
 
@@ -237,16 +222,12 @@ def run(cfg: Config = CONFIG) -> None:
     num_steps = cfg.num_steps
     num_players = 2 * num_games
     steps_per_iter = num_players * num_steps
-    num_iterations = cfg.total_timesteps // steps_per_iter
-    if num_iterations <= 0:
-        raise SystemExit(f"total_timesteps 太小：每轮需要 {steps_per_iter} 步，至少训练 1 轮")
     games_per_minibatch = num_games // cfg.num_minibatches
     print(
         f"[train] 对手分布: "
         + ", ".join(f"{opp} x {count}" for opp, count in zip(cfg.train_opponents, cfg.train_opp_games)),
         flush=True,
     )
-    print(f"[train] num_games={num_games}, num_steps(BPTT)={num_steps}, num_iterations={num_iterations}", flush=True)
 
     checkpoint = None
     resume_path = None
@@ -261,15 +242,21 @@ def run(cfg: Config = CONFIG) -> None:
         start_iteration = int(checkpoint["iteration"]) + 1
         global_step = int(checkpoint["global_step"])
         avg_returns = deque([float(x) for x in checkpoint.get("avg_returns", [])], maxlen=20)
+    num_iterations = remaining_iterations(cfg.total_timesteps, steps_per_iter, start_iteration - 1, global_step)
     if start_iteration > num_iterations:
-        print(f"检查点已到目标轮数 {num_iterations}，无需继续训练", flush=True)
+        if checkpoint is None:
+            raise SystemExit(f"total_timesteps={cfg.total_timesteps} 不足一轮（{steps_per_iter}）")
+        print(f"global_step={global_step}，剩余步数不足一轮（{steps_per_iter}）", flush=True)
         return
+    final_step = global_step + (num_iterations - start_iteration + 1) * steps_per_iter
+    env_seed = seed_training(cfg.seed, global_step)
+    print(f"[train] num_games={num_games}, num_steps(BPTT)={num_steps}, num_iterations={num_iterations}", flush=True)
 
     run_name = f"{cfg.exp_name}_lstm__{cfg.seed}__iter{start_iteration}__{int(time.time())}"
     if cfg.track:
         import wandb
 
-        wandb.init(
+        tracked_run = wandb.init(
             project=cfg.wandb_project_name,
             entity=cfg.wandb_entity,
             sync_tensorboard=True,
@@ -277,7 +264,8 @@ def run(cfg: Config = CONFIG) -> None:
             name=run_name,
             save_code=True,
         )
-    writer = SummaryWriter(str(resolve_path(cfg.tensorboard_dir) / run_name))
+        resources.callback(tracked_run.finish)
+    writer = resources.enter_context(SummaryWriter(str(resolve_path(cfg.tensorboard_dir) / run_name)))
     writer.add_text(
         "hyperparameters",
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in asdict(cfg).items()])),
@@ -349,15 +337,16 @@ def run(cfg: Config = CONFIG) -> None:
         print(f"[resume] {resume_path}：从第 {start_iteration} 轮 / global_step={global_step} 继续", flush=True)
 
     env = SoccerVecEnv(
-        num_games, cfg.seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping
+        num_games, env_seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping
     )
+    resources.callback(env.close)
     next_obs = env.obs
     next_done = np.zeros(num_games, dtype=np.float32)
     next_state = wrapper.initial_state(num_games, device)
 
     # 只按局存观测/动作；两名队友的序列在包装器里作为整体重放（BPTT）
     obs_buf = torch.zeros((num_steps, num_games, 2, OBS_DIM), device=device)
-    action_buf = torch.zeros((num_steps, num_games, 2, 2), device=device)
+    action_buf = torch.zeros((num_steps, num_games, 2, 2), dtype=torch.long, device=device)
     logprob_buf = torch.zeros((num_steps, num_games), device=device)
     reward_buf = torch.zeros((num_steps, num_games), device=device)
     done_buf = torch.zeros((num_steps, num_games), device=device)
@@ -365,17 +354,27 @@ def run(cfg: Config = CONFIG) -> None:
     ep_returns = np.zeros(num_games, dtype=np.float64)
     ep_lengths = np.zeros(num_games, dtype=np.int64)
 
+    chunk_starts = sorted(set(range(0, num_steps, stride)).union(range(initial_steps_eff)))
+    chunks = [(s, min(s + seq_chunk, num_steps), max(0, s - burn_in_eff)) for s in chunk_starts]
+    replay_starts = {begin for _, _, begin in chunks}
+    coverage = np.zeros(num_steps, dtype=np.int64)
+    for start, end, _ in chunks:
+        coverage[start:end] += 1
+    # 权重沿局维广播，每个时间步在所有覆盖它的分段中合计贡献一次。
+    step_weights = torch.as_tensor(1.0 / coverage, dtype=torch.float32, device=device).unsqueeze(1)
+
     start_time = time.time()
     sps_start_step = global_step
     for iteration in range(start_iteration, num_iterations + 1):
         if cfg.anneal_lr:
-            frac = 1.0 - (iteration - 1.0) / num_iterations
+            frac = 1.0 - global_step / final_step
             optimizer.param_groups[0]["lr"] = frac * cfg.learning_rate
 
-        # BPTT 的初始状态：上一轮 rollout 结束时的 state（rollout 在 no_grad 下跑，这里无需 detach 图）
-        initial_state = tuple(t.detach().clone() for t in next_state)
-
+        rollout_states = {}
         for step in range(num_steps):
+            # 保存预热起点实际用于采样的状态，包括跨 rollout 的记忆和队友消息。
+            if step in replay_starts:
+                rollout_states[step] = tuple(t.detach().clone() for t in next_state)
             global_step += num_players
             obs_buf[step] = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
             done_buf[step] = torch.as_tensor(next_done, dtype=torch.float32, device=device)
@@ -407,7 +406,7 @@ def run(cfg: Config = CONFIG) -> None:
 
         # bootstrap + GAE（每个“样本”是一局，奖励/价值都是队伍级）
         with torch.no_grad():
-            next_value = wrapper.value(next_obs, next_done, next_state).reshape(1, -1)
+            next_value = wrapper.value(next_obs, next_done, next_state).reshape(-1)
             next_nonterminal = 1.0 - torch.as_tensor(next_done, dtype=torch.float32, device=device)
             advantages = torch.zeros_like(reward_buf)
             lastgaelam = 0
@@ -424,134 +423,71 @@ def run(cfg: Config = CONFIG) -> None:
                 )
             returns = advantages + value_buf
 
-        b_logprobs = logprob_buf.reshape(-1)
-        b_advantages = advantages.reshape(-1)
-        b_returns = returns.reshape(-1)
-        b_values = value_buf.reshape(-1)
-        flat_inds = np.arange(num_steps * num_games).reshape(num_steps, num_games)
         game_inds = np.arange(num_games)
-
-        # 分段长度、步长、burn_in、开头密集步数由包装器给出的信息传播路径自动收敛。
-        chunk_starts = list(range(0, num_steps, stride))
-        if cfg.use_tbptt and initial_steps_eff > 0:
-            # 开头 initial_steps 步按步长 1 启动分块，不按 chunk_stride 跨步
-            chunk_starts = sorted(set(chunk_starts) | set(range(0, initial_steps_eff)))
-        coverage = torch.zeros(num_steps, device=device)
-        for chunk_start in chunk_starts:
-            coverage[chunk_start : min(chunk_start + seq_chunk, num_steps)] += 1.0
-        step_weights = 1.0 / coverage
-
-        stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "w": 0.0}
+        samples_per_epoch = num_steps * num_games
+        stats = {
+            name: torch.zeros((), device=device)
+            for name in ("policy_loss", "value_loss", "entropy", "old_approx_kl", "approx_kl", "clipfrac")
+        }
         for epoch in range(cfg.update_epochs):
             np.random.shuffle(game_inds)
-            stats = {"pg": 0.0, "v": 0.0, "ent": 0.0, "kl": 0.0, "oldkl": 0.0, "clip": 0.0, "w": 0.0}
+            epoch_kl_sum = torch.zeros((), device=device)
             for start in range(0, num_games, games_per_minibatch):
-                mb_games = game_inds[start : start + games_per_minibatch]
-                mb_flat_all = torch.as_tensor(
-                    flat_inds[:, mb_games].reshape(-1), dtype=torch.long, device=device
-                )
-                # 在整个 minibatch 上计算 advantage 归一化统计量，各段共用
-                mb_adv_mean = b_advantages[mb_flat_all].mean()
-                mb_adv_std = b_advantages[mb_flat_all].std() + 1e-8
-                mb_state0 = wrapper.select_state(initial_state, mb_games)
+                mb_games = torch.as_tensor(game_inds[start : start + games_per_minibatch], device=device)
+                mb_obs = obs_buf[:, mb_games]
+                mb_actions = action_buf[:, mb_games]
+                mb_dones = done_buf[:, mb_games]
+                mb_logprobs = logprob_buf[:, mb_games]
+                mb_returns = returns[:, mb_games]
+                mb_values = value_buf[:, mb_games]
+                mb_advantages = advantages[:, mb_games]
+                if cfg.norm_adv and mb_advantages.numel() > 1:
+                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
                 optimizer.zero_grad()
 
-                for chunk_start in chunk_starts:
-                    chunk_end = min(chunk_start + seq_chunk, num_steps)
-                    chunk_w = step_weights[chunk_start:chunk_end].repeat_interleave(len(mb_games))
-                    wsum = chunk_w.sum()
-                    if chunk_start == 0:
-                        chunk_state = mb_state0
-                    else:
-                        # burn_in >= 段起点 -> 从 rollout 起点精确重放；否则从 s-burn_in 的零状态重放 burn_in 步
-                        begin = max(0, chunk_start - burn_in_eff)
-                        chunk_state = mb_state0 if begin == 0 else wrapper.zero_state(mb_state0)
-                        if chunk_start > begin:
-                            chunk_state = wrapper.advance_state(
-                                obs_buf[begin:chunk_start, mb_games],
-                                done_buf[begin:chunk_start, mb_games],
-                                chunk_state,
-                            )
-
-                    chunk_flat = torch.as_tensor(
-                        flat_inds[chunk_start:chunk_end, mb_games].reshape(-1),
-                        dtype=torch.long,
-                        device=device,
-                    )
-                    out = wrapper.evaluate(
-                        obs_buf[chunk_start:chunk_end, mb_games],
-                        action_buf[chunk_start:chunk_end, mb_games],
-                        done_buf[chunk_start:chunk_end, mb_games],
-                        chunk_state,
-                    )
-                    newlogprob = out["logprob"].reshape(-1)
-                    entropy = out["entropy"].reshape(-1)
-                    newvalue = out["value"].reshape(-1)
-
-                    logratio = newlogprob - b_logprobs[chunk_flat]
-                    ratio = logratio.exp()
-                    with torch.no_grad():
-                        old_approx_kl = ((-logratio) * chunk_w).sum() / wsum
-                        approx_kl = (((ratio - 1) - logratio) * chunk_w).sum() / wsum
-                        clipfrac = (
-                            (((ratio - 1.0).abs() > cfg.clip_coef).float() * chunk_w).sum() / wsum
-                        ).item()
-
-                    mb_advantages = b_advantages[chunk_flat]
-                    if cfg.norm_adv:
-                        mb_advantages = (mb_advantages - mb_adv_mean) / mb_adv_std
-                    pg_loss1 = -mb_advantages * ratio
-                    pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - cfg.clip_coef, 1 + cfg.clip_coef)
-                    pg_terms = torch.max(pg_loss1, pg_loss2)
-                    pg_sum = (pg_terms * chunk_w).sum()
-
-                    if cfg.clip_vloss:
-                        v_terms = 0.5 * torch.max(
-                            (newvalue - b_returns[chunk_flat]) ** 2,
-                            (
-                                b_values[chunk_flat]
-                                + torch.clamp(
-                                    newvalue - b_values[chunk_flat],
-                                    -cfg.clip_coef,
-                                    cfg.clip_coef,
-                                )
-                                - b_returns[chunk_flat]
-                            )
-                            ** 2,
+                for chunk_start, chunk_end, begin in chunks:
+                    chunk_state = wrapper.select_state(rollout_states[begin], mb_games)
+                    if begin < chunk_start:
+                        chunk_state = wrapper.advance_state(
+                            mb_obs[begin:chunk_start], mb_dones[begin:chunk_start], chunk_state
                         )
-                    else:
-                        v_terms = 0.5 * (newvalue - b_returns[chunk_flat]) ** 2
-                    v_sum = (v_terms * chunk_w).sum()
-                    ent_sum = (entropy * chunk_w).sum()
-                    loss = (pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum) / (
-                        num_steps * len(mb_games)
-                    )
+                    segment = slice(chunk_start, chunk_end)
+                    out = wrapper.evaluate(mb_obs[segment], mb_actions[segment], mb_dones[segment], chunk_state)
+                    weight = step_weights[segment]
+                    logratio = out["logprob"] - mb_logprobs[segment]
+                    ratio = logratio.exp()
+                    advantage = mb_advantages[segment]
+                    clipped_ratio = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
+                    pg_sum = (torch.maximum(-advantage * ratio, -advantage * clipped_ratio) * weight).sum()
 
+                    newvalue = out["value"]
+                    target = mb_returns[segment]
+                    v_error = (newvalue - target).square()
+                    if cfg.clip_vloss:
+                        oldvalue = mb_values[segment]
+                        clipped_value = oldvalue + (newvalue - oldvalue).clamp(-cfg.clip_coef, cfg.clip_coef)
+                        v_error = torch.maximum(v_error, (clipped_value - target).square())
+                    v_sum = 0.5 * (v_error * weight).sum()
+                    ent_sum = (out["entropy"] * weight).sum()
+                    loss = (pg_sum - cfg.ent_coef * ent_sum + cfg.vf_coef * v_sum) / mb_advantages.numel()
                     loss.backward()
-                    stats["pg"] += pg_sum.item()
-                    stats["v"] += v_sum.item()
-                    stats["ent"] += ent_sum.item()
-                    stats["kl"] += approx_kl.item() * wsum.item()
-                    stats["oldkl"] += old_approx_kl.item() * wsum.item()
-                    stats["clip"] += clipfrac * wsum.item()
-                    stats["w"] += wsum.item()
+
+                    with torch.no_grad():
+                        stats["policy_loss"] += pg_sum
+                        stats["value_loss"] += v_sum
+                        stats["entropy"] += ent_sum
+                        stats["old_approx_kl"] += (-logratio * weight).sum()
+                        epoch_kl_sum += ((logratio.expm1() - logratio) * weight).sum()
+                        stats["clipfrac"] += (((ratio - 1).abs() > cfg.clip_coef) * weight).sum()
 
                 nn.utils.clip_grad_norm_(wrapper.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
-            mean_kl = stats["kl"] / max(stats["w"], 1e-8)
-            if cfg.target_kl is not None and mean_kl > cfg.target_kl:
+            stats["approx_kl"] += epoch_kl_sum
+            if cfg.target_kl is not None and epoch_kl_sum.item() / samples_per_epoch > cfg.target_kl:
                 break
 
-        n_stats = max(stats["w"], 1e-8)
-        mean_pg_loss = stats["pg"] / n_stats
-        mean_v_loss = stats["v"] / n_stats
-        mean_entropy = stats["ent"] / n_stats
-        mean_old_kl = stats["oldkl"] / n_stats
-        mean_kl_all = stats["kl"] / n_stats
-        mean_clipfrac = stats["clip"] / n_stats
-
-        y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy()
+        y_pred, y_true = value_buf.cpu().numpy(), returns.cpu().numpy()
         var_y = np.var(y_true)
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
 
@@ -561,12 +497,9 @@ def run(cfg: Config = CONFIG) -> None:
             {"global_step": global_step, "total_timesteps": cfg.total_timesteps},
             global_step,
         )
-        writer.add_scalar("losses/value_loss", mean_v_loss, global_step)
-        writer.add_scalar("losses/policy_loss", mean_pg_loss, global_step)
-        writer.add_scalar("losses/entropy", mean_entropy, global_step)
-        writer.add_scalar("losses/old_approx_kl", mean_old_kl, global_step)
-        writer.add_scalar("losses/approx_kl", mean_kl_all, global_step)
-        writer.add_scalar("losses/clipfrac", mean_clipfrac, global_step)
+        samples_updated = (epoch + 1) * samples_per_epoch
+        for name, total in stats.items():
+            writer.add_scalar(f"losses/{name}", total.item() / samples_updated, global_step)
         writer.add_scalar("losses/explained_variance", explained_var, global_step)
         sps = int((global_step - sps_start_step) / (time.time() - start_time))
         print("SPS:", sps, flush=True)
@@ -589,7 +522,7 @@ def run(cfg: Config = CONFIG) -> None:
                     flush=True,
                 )
 
-        if cfg.save_every_iters and iteration % cfg.save_every_iters == 0:
+        if iteration == num_iterations or (cfg.save_every_iters and iteration % cfg.save_every_iters == 0):
             save_checkpoint(
                 cfg,
                 checkpoint_path(cfg, iteration),
@@ -599,18 +532,6 @@ def run(cfg: Config = CONFIG) -> None:
                 optimizer=optimizer,
                 avg_returns=avg_returns,
             )
-
-    save_checkpoint(
-        cfg,
-        checkpoint_path(cfg, num_iterations),
-        iteration=num_iterations,
-        global_step=global_step,
-        wrapper=wrapper,
-        optimizer=optimizer,
-        avg_returns=avg_returns,
-    )
-    env.close()
-    writer.close()
 
 
 if __name__ == "__main__":

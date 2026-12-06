@@ -28,7 +28,6 @@ training/ 下两个内置训练脚本保存的格式，遇到其他格式会给�
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -39,6 +38,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from checkpoint_io import atomic_output, read_checkpoint  # noqa: E402
 from config import TRAIN  # noqa: E402
 
 if str(TRAIN) not in sys.path:
@@ -52,7 +52,7 @@ MSG_DIM = 8
 OBS_DIM = 48
 ACTION_DIM = 58
 
-FF_MODELS = {"mlp", "mlp_shallow", "linear"}
+FF_MODELS = {"mlp": (0, 2, 4), "mlp_shallow": (0, 2), "linear": (0,)}
 LSTM_MODELS = {"lstm", "lstm_small"}
 
 
@@ -106,88 +106,81 @@ def decode_20bit(text: str, nbytes: int) -> bytes:
 
 
 # ---------------------------------------------------------------- 检查点解析
-def _to_np(t: torch.Tensor) -> np.ndarray:
-    return t.detach().cpu().numpy().astype(np.float32)
+def _tensor(state: dict, key: str) -> np.ndarray:
+    t = state.get(key)
+    if not isinstance(t, torch.Tensor) or t.layout != torch.strided or not t.is_floating_point():
+        _fail(f"检查点缺少浮点权重 {key} 或格式有误；自定义模型需自行实现转换。")
+    a = t.detach().to(device="cpu", dtype=torch.float32).numpy()
+    if not a.size or not np.isfinite(a).all():
+        _fail(f"权重 {key} 为空或包含不能表示为有限 float32 的元素。")
+    return a
 
 
-def _ff_tensors(config: dict, state: dict) -> tuple[dict, list]:
-    model_name = config.get("actor_model") or "mlp"
-    if model_name not in FF_MODELS:
+def _ff_tensors(model_name: str, state: dict) -> tuple[dict, list]:
+    if not isinstance(model_name, str) or model_name not in FF_MODELS:
         _fail(
             f"普通 PPO 自动导出目前只支持前馈 actor {sorted(FF_MODELS)}；"
             f"当前 actor_model={model_name!r} 需要自行实现转换（可复用本脚本的权重编码格式）。"
         )
-    idxs = sorted(
-        int(k.split(".")[1])
-        for k in state
-        if k.startswith("pi.") and k.endswith(".weight")
-    )
-    if not idxs:
-        _fail("检查点缺少内置 Wrapper 的 pi.* 权重；自定义包装器需自行实现转换。")
+    idxs = FF_MODELS[model_name]
+    expected = {f"pi.{i}.{param}" for i in idxs for param in ("weight", "bias")}
+    found = {key for key in state if key.startswith("pi.")}
+    if found != expected:
+        _fail(f"检查点 pi.* 权重与内置 {model_name} 不符：缺少 {sorted(expected - found)}，多出 {sorted(found - expected)}")
     tensors = {}
     layers = []
-    for i, li in enumerate(idxs, start=1):
-        w = state.get(f"pi.{li}.weight")
-        b = state.get(f"pi.{li}.bias")
-        if w is None or b is None:
-            _fail(f"检查点缺少 pi.{li}.weight / pi.{li}.bias")
-        w_np, b_np = _to_np(w), _to_np(b)
-        if w_np.ndim != 2 or b_np.shape != (w_np.shape[0],):
-            _fail(f"pi.{li} 形状异常：weight={tuple(w_np.shape)} bias={tuple(b_np.shape)}")
-        tensors[f"l{i - 1}.w"] = w_np
-        tensors[f"l{i - 1}.b"] = b_np
-        layers.append((int(w_np.shape[1]), int(w_np.shape[0])))
-    if layers[0][0] != OBS_DIM or layers[-1][1] != ACTION_DIM:
-        _fail(f"前馈网络输入/输出必须为 {OBS_DIM}/{ACTION_DIM}，当前为 {layers}")
+    in_dim = OBS_DIM
+    for i, li in enumerate(idxs):
+        w = _tensor(state, f"pi.{li}.weight")
+        b = _tensor(state, f"pi.{li}.bias")
+        if w.ndim != 2 or w.shape[1] != in_dim or b.shape != (w.shape[0],):
+            _fail(f"pi.{li} 需要 {in_dim} 维输入并按输出维度配备偏置，实际 weight={w.shape} bias={b.shape}")
+        tensors[f"l{i}.w"] = w
+        tensors[f"l{i}.b"] = b
+        layers.append((in_dim, w.shape[0]))
+        in_dim = w.shape[0]
+    if in_dim != ACTION_DIM:
+        _fail(f"前馈网络需要 {ACTION_DIM} 维动作输出，实际为 {in_dim}")
     return tensors, layers
 
 
 def _lstm_player_tensors(state: dict, model_idx: int, prefix: str) -> dict:
     base = f"models.{model_idx}."
-    names = {
-        "cell.w_ih": "cell.linear_ih.weight",
-        "cell.b_ih": "cell.linear_ih.bias",
-        "cell.w_hh": "cell.linear_hh.weight",
-        "cell.b_hh": "cell.linear_hh.bias",
-        "actor.w": "head.weight",
-        "actor.b": "head.bias",
-        "message.w": "msg_head.weight",
-        "message.b": "msg_head.bias",
-    }
+    w_hh = _tensor(state, base + "cell.linear_hh.weight")
+    if w_hh.ndim != 2:
+        _fail(f"{base}cell.linear_hh.weight 应为二维，实际形状 {w_hh.shape}")
+    hidden = w_hh.shape[1]
+    gate_dim = 4 * hidden
+    specs = (
+        ("cell.w_ih", "cell.linear_ih.weight", (gate_dim, OBS_DIM + MSG_DIM)),
+        ("cell.b_ih", "cell.linear_ih.bias", (gate_dim,)),
+        ("cell.w_hh", "cell.linear_hh.weight", (gate_dim, hidden)),
+        ("cell.b_hh", "cell.linear_hh.bias", (gate_dim,)),
+        ("actor.w", "head.weight", (ACTION_DIM, hidden)),
+        ("actor.b", "head.bias", (ACTION_DIM,)),
+        ("message.w", "msg_head.weight", (MSG_DIM, hidden)),
+        ("message.b", "msg_head.bias", (MSG_DIM,)),
+    )
     tensors = {}
-    for short, full in names.items():
-        t = state.get(base + full)
-        if t is None:
-            _fail(
-                f"检查点缺少 {base}{full}：只支持内置 TeamLSTMWrapper 的网络结构；"
-                "自定义包装器/改过 preprocess 的模型需要自行实现转换。"
-            )
-        tensors[prefix + short] = _to_np(t)
-    w_ih = tensors[prefix + "cell.w_ih"]
-    w_hh = tensors[prefix + "cell.w_hh"]
-    actor = tensors[prefix + "actor.w"]
-    msg = tensors[prefix + "message.w"]
-    H = int(w_hh.shape[0] // 4) if w_hh.ndim == 2 else 0
-    if (
-        H <= 0
-        or w_ih.shape != (4 * H, OBS_DIM + MSG_DIM)
-        or w_hh.shape != (4 * H, H)
-        or actor.shape != (ACTION_DIM, H)
-        or msg.shape != (MSG_DIM, H)
-    ):
-        _fail(
-            "循环网络形状不符合内置手写 LSTM 单元："
-            f"w_ih={tuple(w_ih.shape)} w_hh={tuple(w_hh.shape)} actor={tuple(actor.shape)} message={tuple(msg.shape)}"
-        )
+    for short, full, expected in specs:
+        a = w_hh if short == "cell.w_hh" else _tensor(state, base + full)
+        if a.shape != expected:
+            _fail(f"{base}{full} 的形状应为 {expected}，实际为 {a.shape}")
+        tensors[prefix + short] = a
     return tensors
 
 
 def load_checkpoint(path: Path) -> tuple[str, dict, dict, dict]:
     """返回 (wrapper 类型, config, state_dict, models 元数据)。"""
-    ckpt = torch.load(path, map_location="cpu", weights_only=False)
-    config = ckpt.get("config") or {}
-    state = ckpt.get("agent") or {}
-    models = ckpt.get("models") or {}
+    ckpt = read_checkpoint(path)
+    config = ckpt.get("config")
+    models = ckpt.get("models")
+    state = ckpt["agent"]
+    if any(value is not None and not isinstance(value, dict) for value in (config, models)):
+        _fail("检查点的 config 和 models 字段应为字典。")
+    config, models = config or {}, models or {}
+    if not all(isinstance(k, str) for k in state):
+        _fail("检查点的 agent 字段应为按名称索引的 state_dict。")
     fmt = ckpt.get("format_version")
     if fmt == 2 and any(k.startswith("pi.") for k in state):
         return "ff", config, state, models
@@ -203,7 +196,11 @@ def load_checkpoint(path: Path) -> tuple[str, dict, dict, dict]:
 
 # ---------------------------------------------------------------- C++ 代码生成
 def _weights_cpp(tensors: dict, enc: str) -> str:
-    raw, meta = pack_tensors_bytes(tensors, enc=enc)
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            raw, meta = pack_tensors_bytes(tensors, enc=enc)
+    except FloatingPointError:
+        _fail(f"权重超出 {enc} 编码的可表示范围，请改用 --enc f32。")
     payload = encode_20bit(raw)
     lines = "\n".join(f'    "{payload[i:i + 4000]}"' for i in range(0, len(payload), 4000))
     specs = "\n".join(
@@ -339,7 +336,7 @@ static std::vector<float> ff_forward(const float* x, int n_in) {{
 '''
 
 
-def _lstm_model_cpp(load_expr: str) -> str:
+def _lstm_model_cpp() -> str:
     return f'''// ---- 内置手写单步 LSTM（TeamLSTMWrapper 的 lstm / lstm_small） ----
 struct LstmNet {{
     const weights::Tensor *wih, *bih, *whh, *bhh, *aw, *ab, *mw, *mb;
@@ -425,14 +422,14 @@ int main() {
     std::ios::sync_with_stdio(false);
     std::string magic;
     long long ver = 0;
-    if (!(std::cin >> magic >> ver)) return 0;
+    if (!(std::cin >> magic >> ver) || magic != "SOCCER2V2" || ver != 1) return 0;
     soccer::Config c;
     long long msg_max, idx, step_ms, first_ms;
-    std::cin >> c.w >> c.h >> c.goal >> c.chamfer >> c.rp >> c.rb
+    if (!(std::cin >> c.w >> c.h >> c.goal >> c.chamfer >> c.rp >> c.rb
             >> c.acc_max >> c.pf_n >> c.pf_d >> c.bf_n >> c.bf_d
             >> c.kick_max >> c.kick_reach >> c.kick_cooldown
             >> c.e_wall_n >> c.e_wall_d >> c.e_ball_n >> c.e_ball_d >> c.e_pp_n >> c.e_pp_d
-            >> c.steps >> c.stall >> msg_max >> idx >> step_ms >> first_ms;
+            >> c.steps >> c.stall >> msg_max >> idx >> step_ms >> first_ms) || (idx != 0 && idx != 1)) return 0;
     c.msg_max = msg_max;
 
     weights::init();
@@ -444,7 +441,9 @@ int main() {
     char buf[128];
     while (std::cin >> o.t >> o.left >> o.my_score >> o.opp_score >> o.mate_msg
              >> o.bx >> o.by >> o.bvx >> o.bvy) {
-        for (auto& p : o.pl) std::cin >> p.x >> p.y >> p.vx >> p.vy >> p.cd;
+        for (auto& p : o.pl) {
+            if (!(std::cin >> p.x >> p.y >> p.vx >> p.vy >> p.cd)) return 0;
+        }
         nnf::features(c, o, f);
 @@STEP@@
         const soccer::Action a = nnf::decode(mv, kk);
@@ -463,9 +462,9 @@ def _nnfeat_inline() -> str:
     return text.strip()
 
 
-def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details: str) -> str:
+def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details: dict) -> str:
     if wrapper == "ff":
-        model_cpp = _ff_model_cpp(details["layers"])  # type: ignore[index]
+        model_cpp = _ff_model_cpp(details["layers"])
         init_cpp = ""
         step_cpp = '''        std::vector<float> z = ff_forward(f, nnf::OBS_DIM);
         int mv = 0, kk = 0;
@@ -478,9 +477,9 @@ def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details
             "// 每名球员独立使用同一前馈 actor 网络，MSG 恒为 0；Critic 只用于训练，不导出。\n"
         )
     else:
-        model_cpp = _lstm_model_cpp(details["load_expr"])  # type: ignore[index]
+        model_cpp = _lstm_model_cpp()
         init_cpp = (
-            f'    const LstmNet NET = {details["load_expr"]};\n'  # type: ignore[index]
+            f'    const LstmNet NET = {details["load_expr"]};\n'
             "    std::vector<float> h_state(NET.H, 0.f), c_state(NET.H, 0.f);"
         )
         step_cpp = '''        float x[INPUT_DIM];
@@ -497,11 +496,12 @@ def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details
         for (int i = 1; i < nnf::N_MOVE; ++i) if (logits[i] > logits[mv]) mv = i;
         for (int i = 1; i < nnf::N_KICK; ++i) if (logits[nnf::N_MOVE + i] > logits[nnf::N_MOVE + kk]) kk = i;
         int msg_out = 0;
-        for (int i = 0; i < MSG_DIM; ++i) if (m[i] >= 0.f) msg_out |= (1 << i);'''
+        for (int i = 0; i < MSG_DIM; ++i) if (m[i] >= 0.f) msg_out |= (1 << i);
+        if (msg_out > c.msg_max) msg_out = 0;'''
         header = (
             "// 自动生成：由 training/export_player.py 从内置 TeamLSTMWrapper 导出。\n"
             "// 结构：48 维环境特征 + 8 维队友消息 -> 手写单步 LSTM -> 动作 logit + 8 维消息。\n"
-            "// 每名球员进程只跑自己 IDX 对应的 Actor；队友消息用上一行 MATE_MSG 的 8 个符号位近似。\n"
+            "// 每名球员进程只跑自己 IDX 对应的 Actor；本帧 MATE_MSG 的 8 个符号位近似队友上一步的连续消息。\n"
             "// Critic 只用于训练，不导出（C++ 推理不需要价值）。\n"
         )
     header += (
@@ -511,24 +511,19 @@ def build_source(wrapper: str, tensors: dict, enc: str, ckpt_path: Path, details
         "//   - TeamLSTMWrapper: player*_model ∈ {lstm, lstm_small}\n"
         "// 自定义模型、自定义包装器（或改过 preprocess/postprocess/消息语义）需要自行实现转换；\n"
         "// 本文件的 20bit/UTF-8 权重编码与反量化代码可以复用。\n"
-        f"// 来源检查点：{ckpt_path.name}\n"
+        f"// 来源检查点：{ckpt_path.name!r}\n"
         f"// 量化编码：{enc}；权重字符编码：20 bit/字符（UTF-8）\n"
     )
     source = MAIN_TEMPLATE
-    source = source.replace("@@HEADER@@", header)
     source = source.replace("@@NNFEAT@@", _nnfeat_inline())
     source = source.replace("@@WEIGHTS@@", _weights_cpp(tensors, enc=enc))
     source = source.replace("@@MODEL@@", model_cpp)
     source = source.replace("@@INIT@@", init_cpp)
     source = source.replace("@@STEP@@", step_cpp)
-    source = source.replace(
-        "@@INPUT_DIM@@",
-        str(OBS_DIM + MSG_DIM),
-    )
     source = source.replace("@@INPUT_DIM@@", str(OBS_DIM + MSG_DIM))
     source = source.replace("@@MSG_DIM@@", str(MSG_DIM))
     source = source.replace("@@ACTION_DIM@@", str(ACTION_DIM))
-    return source
+    return source.replace("@@HEADER@@", header)
 
 
 # ---------------------------------------------------------------- 主流程
@@ -540,14 +535,21 @@ def convert(checkpoint: Path, out: Path, enc: str = "f16") -> None:
     wrapper, config, state, models = load_checkpoint(checkpoint)
 
     if wrapper == "ff":
-        tensors, layers = _ff_tensors(config, state)
+        actor = models.get("actor") or config.get("actor_model") or "mlp"
+        tensors, layers = _ff_tensors(actor, state)
         details = {"layers": layers}
-        desc = f"前馈 Wrapper actor_model={config.get('actor_model') or 'mlp'}，层={layers}"
+        desc = f"前馈 Wrapper actor_model={actor}，层={layers}"
     else:
         p0 = models.get("player0") or config.get("player0_model", "lstm")
         p1 = models.get("player1") or config.get("player1_model", "lstm")
-        share = bool(models.get("share", config.get("share_teammate_network", True)))
-        if p0 not in LSTM_MODELS or p1 not in LSTM_MODELS:
+        has_player1 = any(k.startswith("models.1.") for k in state)
+        share = models.get("share", config.get("share_teammate_network", not has_player1))
+        if not isinstance(share, bool) or (share and has_player1):
+            _fail("检查点的 Actor 共享标记与 models.* 权重不一致。")
+        msg_dims = tuple(config.get(f"player{i}_msg_dim", MSG_DIM) for i in range(2))
+        if msg_dims != (MSG_DIM, MSG_DIM):
+            _fail(f"循环导出只支持两名球员均为 {MSG_DIM} 维的符号消息，当前维度为 {msg_dims}。")
+        if not isinstance(p0, str) or not isinstance(p1, str) or p0 not in LSTM_MODELS or p1 not in LSTM_MODELS:
             _fail(
                 f"循环模型 {p0!r}/{p1!r} 不在内置转换器支持列表 {sorted(LSTM_MODELS)} 中；"
                 "自定义模型/包装器需要自行实现转换。"
@@ -567,18 +569,9 @@ def convert(checkpoint: Path, out: Path, enc: str = "f16") -> None:
 
     n_params = sum(int(np.asarray(v).size) for v in tensors.values())
     source = build_source(wrapper, tensors, enc, checkpoint, details)
-    # 20bit/字符编码需要用到的常量在 STEP 里通过 @@ 替换；这里再替换一次以防顺序问题
-    source = source.replace("@@INPUT_DIM@@", str(OBS_DIM + MSG_DIM))
-    source = source.replace("@@MSG_DIM@@", str(MSG_DIM))
-    source = source.replace("@@ACTION_DIM@@", str(ACTION_DIM))
-    if "@@" in source:
-        # 仅允许检查点路径里出现的字符，避免漏替换
-        leftovers = [s for s in ("@@HEADER@@", "@@NNFEAT@@", "@@WEIGHTS@@", "@@MODEL@@", "@@INIT@@", "@@STEP@@") if s in source]
-        if leftovers:
-            _fail(f"内部模板占位符未替换：{leftovers}")
-
     n_chars = len(source)
-    raw_bytes = len(source.encode("utf-8"))
+    encoded = source.encode("utf-8")
+    raw_bytes = len(encoded)
     if n_chars > MAX_SOURCE_CHARS:
         _fail(
             f"源码 {n_chars:,} 字符，超过提交上限 {MAX_SOURCE_CHARS:,}；"
@@ -589,10 +582,8 @@ def convert(checkpoint: Path, out: Path, enc: str = "f16") -> None:
             f"源码 {raw_bytes:,} 字节，超过提交上限 {MAX_SOURCE_BYTES:,}；"
             f"总参数 {n_params:,}（enc={enc}），请改用 --enc i8 或更小的模型"
         )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".tmp")
-    tmp.write_text(source, encoding="utf-8", newline="\n")
-    os.replace(tmp, out)
+    with atomic_output(out) as stream:
+        stream.write(encoded)
     print(
         f"已导出 {out}（{desc}，参数 {n_params:,}，{n_chars:,} 字符 / {raw_bytes:,} 字节，enc={enc}）",
         flush=True,

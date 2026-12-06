@@ -4,8 +4,7 @@
   始终以 config.py 为准（续训时也一样，不采用检查点里保存的旧值）。
 - 输出只有训练检查点（.pt），不再导出 player.cpp：每 save_every_iters 轮保存模型、优化器状态、
   已训练轮数 / global_step 等；把 config.resume_from 指向该文件即可续训。
-- 续训不恢复随机数状态：config 未修改时，权重、优化器状态、LR / 步数进度等与不中断训练在统计上
-  一致，但随机序列不同，不保证逐位一致。
+- 续训按已采样的 global_step 派生新的环境、动作和洗牌种子，同一断点可复现。环境从开球重新开始。
 - 训练时按 train_opponents / train_opp_games 把 num_games 局分配给多个对手（局数之和须等于 num_games）。
 - 对手名分三类：builtin_*（4 个内置实现）、ep8_*（ep8_bots/ 下的第 8 集 bot，
   ep8_team* 同前缀 <name> 与 <name>.partner 成队，ep8_roles 复用内置 roles）、
@@ -24,11 +23,11 @@ from __future__ import annotations
 
 import copy
 import math
-import os
 import random
 import sys
 import time
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,14 +43,15 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from config import CONFIG, HERE, TRAIN, Config  # noqa: E402
+from checkpoint_io import atomic_output, read_checkpoint  # noqa: E402
+from config import CONFIG, HERE, TRAIN, Config, validate_common_config  # noqa: E402
 from models import model_structure  # noqa: E402
 
 if str(TRAIN) not in sys.path:
     sys.path.insert(0, str(TRAIN))
 
 from soccer_env import N_KICK, N_MOVE, OBS_DIM, SoccerEnv  # noqa: E402
-from opponents import ExternalBots, OpponentSpec, resolve_opponent  # noqa: E402
+from opponents import STALL_STEPS, ExternalBots, OpponentSpec, resolve_opponent  # noqa: E402
 from wrapper import Wrapper  # noqa: E402
 
 CHECKPOINT_FORMAT_VERSION = 2
@@ -121,7 +121,11 @@ MOVE_RAW, KICK_RAW = _build_decode_tables()
 def decode_actions(action):
     """(num_envs, 2) 的 (移动, 踢球) → (num_games, 2, 5) 原始动作，与 nnf::decode 逐位一致。"""
     a = np.asarray(action, dtype=np.int32).reshape(-1, 2)
-    raw = MOVE_RAW[a[:, 0]] + KICK_RAW[a[:, 1]]
+    move, kick = a.T
+    # 官方解码器对越界的分量输出 0，其余分量照常生效。
+    move = np.where((0 <= move) & (move < N_MOVE), move, 0)
+    kick = np.where((0 <= kick) & (kick < N_KICK), kick, 0)
+    raw = MOVE_RAW[move] + KICK_RAW[kick]
     return raw.reshape(-1, 2, 5)
 
 
@@ -142,40 +146,61 @@ class SoccerVecEnv:
         opp_games: list[int],
         shaping: float,
     ):
+        if num_games <= 0:
+            raise ValueError("num_games 必须大于 0")
         self.num_games = num_games
         self.num_envs = 2 * num_games
+        self.reset_rng = np.random.default_rng(seed)
         self.shaping = shaping
+        self.steps_since_kick = np.zeros(num_games, dtype=np.int32)
         # 按配置把 num_games 局连续分段分给多个对手（各段局数之和已在外层校验等于 num_games）
-        self.game_opponents = [name for name, count in zip(opponents, opp_games) for _ in range(int(count))]
+        self.game_opponents = [name for name, count in zip(opponents, opp_games, strict=True) for _ in range(count)]
         if len(self.game_opponents) != num_games:
             raise ValueError(f"对手局数之和 {len(self.game_opponents)} 必须等于 num_games={num_games}")
         self.env = SoccerEnv(n_games=num_games, seed=seed, threads=threads)
-        external_specs: dict[int, OpponentSpec] = {}
-        for g, name in enumerate(self.game_opponents):
-            spec = resolve_opponent(name)
-            if spec.builtin is not None:
-                self.env.set_opp(g, spec.builtin)
-            else:
-                self.env.set_opp(g, "")  # B 队由 Python 侧外部 bot 控制
-                external_specs[g] = spec
-        self.single_observation_space = SimpleNamespace(shape=(OBS_DIM,))
-        self.single_action_space = SimpleNamespace(shape=(2,))
-        self.external = ExternalBots(external_specs, num_games) if external_specs else None
-        self.last_score = np.zeros((num_games, 2), dtype=np.int32)
-        self.obs = self.env.obs()[:, :2]
+        self.external = None
+        try:
+            external_specs: dict[int, OpponentSpec] = {}
+            for g, name in enumerate(self.game_opponents):
+                spec = resolve_opponent(name)
+                if spec.builtin is not None:
+                    self.env.set_opp(g, spec.builtin)
+                else:
+                    self.env.set_opp(g, "")  # B 队由 Python 侧外部 bot 控制
+                    external_specs[g] = spec
+            self.single_observation_space = SimpleNamespace(shape=(OBS_DIM,))
+            self.single_action_space = SimpleNamespace(shape=(2,))
+            if external_specs:
+                self.external = ExternalBots(external_specs, num_games)
+            self.last_score = np.zeros((num_games, 2), dtype=np.int32)
+            self.obs = self.env.obs()[:, :2]
+        except BaseException:
+            self.close()
+            raise
 
     def reset_episodes(self, seeds, first_kicks):
         """用指定种子重开全部局（评测用），外部 bot 同步重启。"""
+        seeds = np.asarray(seeds)
+        first_kicks = np.asarray(first_kicks)
+        if seeds.shape != (self.num_games,) or first_kicks.shape != (self.num_games,):
+            raise ValueError("每局需要一个种子和一个开球方")
+        if not np.isin(first_kicks, (0, 1)).all():
+            raise ValueError("开球方编号必须为 0 或 1")
         for g in range(self.num_games):
             self.env.reset(g, int(seeds[g]), int(first_kicks[g]))
         if self.external is not None:
             self.external.start_all()
-        self.last_score = np.zeros((self.num_games, 2), dtype=np.int32)
+        self.steps_since_kick.fill(0)
+        self.last_score.fill(0)
         self.obs = self.env.obs()[:, :2]
         return self.obs.reshape(-1, OBS_DIM)
 
     def reset(self):
-        self.obs = self.env.obs()[:, :2]
+        # 构造或自动换局时环境已在开球位；中途 reset 必须同时重开物理和外部进程。
+        _, ticks = self.env.state()
+        if ticks.any():
+            seeds = self.reset_rng.integers(0, 2**31, size=self.num_games)
+            return self.reset_episodes(seeds, np.arange(self.num_games) % 2)
         return self.obs.reshape(-1, OBS_DIM)
 
     def step(self, action):
@@ -195,18 +220,30 @@ class SoccerVecEnv:
                     if int(g) in self.external.specs:
                         self.external.restart(int(g))
         obs = self.env.obs()[:, :2]
-        # 与 train_example.py 一致：进球/失球 + 球向对方球门推进 + 球靠近自己的塑形奖励
-        closer = np.clip(self.obs[..., 26] - obs[..., 26], -0.1, 0.1) * (rew[:, :2, 0] == 0)
-        rewards = (rew[:, :2, 0] + rew[:, :2, 1] + self.shaping * closer).reshape(-1).astype(np.float32)
+        rewards = rew[:, :2, 0] + rew[:, :2, 1]
+        if self.shaping:
+            # kit 在有效踢球时重新计时，进球、僵局或终场都会重新摆球。
+            self.steps_since_kick += 1
+            self.steps_since_kick[rew[:, :, 2].any(axis=1)] = 0
+            repositioned = (rew[:, 0, 0] != 0) | (done != 0)
+            if STALL_STEPS > 0:
+                repositioned |= self.steps_since_kick >= STALL_STEPS
+            self.steps_since_kick[repositioned] = 0
+            closer = np.clip(self.obs[..., 26] - obs[..., 26], -0.1, 0.1)
+            closer[repositioned] = 0
+            rewards += self.shaping * closer
+        rewards = rewards.reshape(-1)
         self.obs = obs
         self.last_score = np.asarray(score, dtype=np.int32).copy()
         dones = np.repeat(done, 2)
         return obs.reshape(-1, OBS_DIM), rewards, dones, {"reward": rewards, "terminated": dones}
 
     def close(self) -> None:
-        if self.external is not None:
-            self.external.close_all()
-        self.env.close()
+        try:
+            if self.external is not None:
+                self.external.close_all()
+        finally:
+            self.env.close()
 
 
 class RecordEpisodeStatistics:
@@ -247,21 +284,34 @@ class RecordEpisodeStatistics:
 
 @torch.no_grad()
 def _evaluate_opponent(wrapper: Wrapper, cfg: Config, device: torch.device, opponent: str) -> dict:
-    """用 SoccerVecEnv 与指定对手打 cfg.eval_games 局固定种子对局，返回进球 / 失球 / 胜平负等指标。"""
+    # 评测用独立副本，避免干扰训练时的包装器辅助历史状态。
+    eval_wrapper = copy.deepcopy(wrapper).eval()
+    eval_wrapper.reset()
+
+    def choose_action(obs_pair, done):
+        return eval_wrapper.greedy_action(obs_pair.reshape(-1, OBS_DIM), device=device).cpu().numpy()
+
+    return evaluate_games(cfg, opponent, choose_action)
+
+
+def evaluate_games(cfg: Config, opponent: str, choose_action) -> dict:
+    """每局首次结束时保存终局比分，忽略已自动重开局的后续结果。"""
     n = cfg.eval_games
     env = SoccerVecEnv(n, cfg.eval_seed, cfg.threads, [opponent], [n], shaping=0.0)
-    # 评测用独立副本，避免干扰训练时的包装器辅助历史状态
-    eval_wrapper = copy.deepcopy(wrapper)
     try:
-        seeds = np.array([cfg.eval_seed + g // 2 for g in range(n)], dtype=np.int64)
-        first_kicks = np.array([g & 1 for g in range(n)], dtype=np.int32)
-        env.reset_episodes(seeds, first_kicks)
-        eval_wrapper.reset()
+        games = np.arange(n)
+        env.reset_episodes(cfg.eval_seed + games // 2, games % 2)
+        done = np.zeros(n, dtype=bool)
+        finished = np.zeros(n, dtype=bool)
+        score = np.zeros((n, 2), dtype=np.int32)
         for _ in range(10000):
-            action = eval_wrapper.greedy_action(env.obs.reshape(-1, OBS_DIM), device=device).cpu().numpy()
-            _, _, done, _ = env.step(action)
-            if done.any():
-                score = env.last_score
+            action = choose_action(env.obs, done)
+            _, _, player_done, _ = env.step(action)
+            done = player_done.reshape(n, 2)[:, 0].astype(bool)
+            just_finished = done & ~finished
+            score[just_finished] = env.last_score[just_finished]
+            finished |= done
+            if finished.all():
                 break
         else:
             raise RuntimeError(f"评测对局（vs {opponent}）未在 10000 步内结束，无法统计结果")
@@ -320,21 +370,21 @@ def save_checkpoint(
         "optimizer": optimizer.state_dict(),
         "avg_returns": [float(x) for x in avg_returns],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    torch.save(checkpoint, tmp_path)
-    os.replace(tmp_path, path)
+    with atomic_output(path) as stream:
+        torch.save(checkpoint, stream)
     print(f"[checkpoint] iter={iteration} global_step={global_step} -> {path}", flush=True)
 
 
 def load_checkpoint(path: Path) -> dict:
     # 一律先读回 CPU：agent / optimizer 的 load_state_dict 会按参数所在设备放置
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint = read_checkpoint(path)
     if checkpoint.get("format_version") != CHECKPOINT_FORMAT_VERSION:
         raise SystemExit(
             f"检查点格式版本不匹配：{checkpoint.get('format_version')} != {CHECKPOINT_FORMAT_VERSION}"
             "（旧版检查点只用于逐位复现，已不再兼容）"
         )
+    if not any(isinstance(k, str) and k.startswith("pi.") for k in checkpoint["agent"]):
+        raise SystemExit("续训需要普通 PPO 检查点，缺少前馈包装器的 pi.* 参数")
     return checkpoint
 
 
@@ -425,38 +475,36 @@ def warn_config_differences(checkpoint: dict, cfg: Config) -> None:
         print("\n".join(diffs), flush=True)
 
 
+def seed_training(seed: int, global_step: int) -> int:
+    """同一断点重复运行时可复现，续训开局使用独立的采样流。"""
+    if global_step:
+        seed = int(np.random.SeedSequence([seed, global_step]).generate_state(1)[0])
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    return seed
+
+
+def remaining_iterations(total_timesteps: int, steps_per_iter: int, completed_iteration: int, global_step: int) -> int:
+    """按检查点实际已采样的步数计算最终轮号，续训可以改变每轮采样量。"""
+    return completed_iteration + max(0, total_timesteps - global_step) // steps_per_iter
+
+
 def run(cfg: Config = CONFIG) -> None:
+    with ExitStack() as resources:
+        _train(cfg, resources)
+
+
+def _train(cfg: Config, resources: ExitStack) -> None:
+    validate_common_config(cfg)
     device = torch.device("cuda" if cfg.cuda and torch.cuda.is_available() else "cpu")
     torch.set_num_threads(cfg.threads)
-    random.seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    torch.manual_seed(cfg.seed)
     torch.backends.cudnn.deterministic = cfg.torch_deterministic
 
     num_envs = cfg.num_games * 2
-    batch_size = int(num_envs * cfg.num_steps)
-    minibatch_size = int(batch_size // cfg.num_minibatches)
-    num_iterations = cfg.total_timesteps // batch_size
-    if num_iterations <= 0:
-        raise SystemExit(f"total_timesteps={cfg.total_timesteps} 不足一个 batch（{batch_size}）")
-    if cfg.eval_every_iters < 0:
-        raise SystemExit("eval_every_iters 不能为负（0 = 关闭评测）")
-    if cfg.eval_every_iters > 0 and cfg.eval_games <= 0:
-        raise SystemExit("eval_games 必须大于 0（或把 eval_every_iters 设为 0 关闭评测）")
-    if not cfg.train_opponents or len(cfg.train_opponents) != len(cfg.train_opp_games):
-        raise SystemExit("train_opponents 与 train_opp_games 必须非空且等长")
-    if any(int(count) <= 0 for count in cfg.train_opp_games):
-        raise SystemExit("train_opp_games 里每个对手的局数都必须大于 0")
-    if sum(int(count) for count in cfg.train_opp_games) != cfg.num_games:
-        raise SystemExit(
-            f"train_opp_games 之和必须等于 num_games={cfg.num_games}，"
-            f"当前为 {sum(int(count) for count in cfg.train_opp_games)}"
-        )
-    if not cfg.eval_opponents:
-        raise SystemExit("eval_opponents 不能为空")
-    # 提前解析对手名：未知名字直接报错并列出可选项
-    for opponent in sorted(set(cfg.train_opponents) | set(cfg.eval_opponents)):
-        resolve_opponent(opponent)
+    batch_size = num_envs * cfg.num_steps
+    if cfg.num_minibatches > batch_size:
+        raise SystemExit(f"num_minibatches={cfg.num_minibatches} 超过批次样本数 {batch_size}")
     print(
         "[train] 对手分布: "
         + ", ".join(f"{opp} x {count}" for opp, count in zip(cfg.train_opponents, cfg.train_opp_games)),
@@ -477,15 +525,20 @@ def run(cfg: Config = CONFIG) -> None:
         start_iteration = int(checkpoint["iteration"]) + 1
         global_step = int(checkpoint["global_step"])
 
+    num_iterations = remaining_iterations(cfg.total_timesteps, batch_size, start_iteration - 1, global_step)
     if start_iteration > num_iterations:
-        print(f"检查点已到目标轮数 {num_iterations}，无需继续训练", flush=True)
+        if checkpoint is None:
+            raise SystemExit(f"total_timesteps={cfg.total_timesteps} 不足一个 batch（{batch_size}）")
+        print(f"global_step={global_step}，剩余步数不足一个 batch（{batch_size}）", flush=True)
         return
+    final_step = global_step + (num_iterations - start_iteration + 1) * batch_size
+    env_seed = seed_training(cfg.seed, global_step)
 
     run_name = f"{cfg.exp_name}__{cfg.seed}__iter{start_iteration}__{int(time.time())}"
     if cfg.track:
         import wandb
 
-        wandb.init(
+        tracked_run = wandb.init(
             project=cfg.wandb_project_name,
             entity=cfg.wandb_entity,
             sync_tensorboard=True,
@@ -493,7 +546,8 @@ def run(cfg: Config = CONFIG) -> None:
             name=run_name,
             save_code=True,
         )
-    writer = SummaryWriter(str(resolve_path(cfg.tensorboard_dir) / run_name))
+        resources.callback(tracked_run.finish)
+    writer = resources.enter_context(SummaryWriter(str(resolve_path(cfg.tensorboard_dir) / run_name)))
     writer.add_text(
         "hyperparameters",
         "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in asdict(cfg).items()])),
@@ -518,13 +572,14 @@ def run(cfg: Config = CONFIG) -> None:
         print(f"[resume] {resume_path}：从第 {start_iteration} 轮 / global_step={global_step} 继续", flush=True)
 
     raw_env = SoccerVecEnv(
-        cfg.num_games, cfg.seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping
+        cfg.num_games, env_seed, cfg.threads, cfg.train_opponents, cfg.train_opp_games, cfg.reward_shaping
     )
+    resources.callback(raw_env.close)
     envs = RecordEpisodeStatistics(raw_env)
 
     # ALGO Logic: Storage setup
     obs = torch.zeros((cfg.num_steps, num_envs) + envs.single_observation_space.shape).to(device)
-    actions = torch.zeros((cfg.num_steps, num_envs) + envs.single_action_space.shape).to(device)
+    actions = torch.zeros((cfg.num_steps, num_envs) + envs.single_action_space.shape, dtype=torch.long, device=device)
     logprobs = torch.zeros((cfg.num_steps, num_envs)).to(device)
     rewards = torch.zeros((cfg.num_steps, num_envs)).to(device)
     dones = torch.zeros((cfg.num_steps, num_envs)).to(device)
@@ -540,7 +595,7 @@ def run(cfg: Config = CONFIG) -> None:
     for iteration in range(start_iteration, num_iterations + 1):
         # Annealing the rate if instructed to do so.
         if cfg.anneal_lr:
-            frac = 1.0 - (iteration - 1.0) / num_iterations
+            frac = 1.0 - global_step / final_step
             lrnow = frac * cfg.learning_rate
             optimizer.param_groups[0]["lr"] = lrnow
 
@@ -557,26 +612,24 @@ def run(cfg: Config = CONFIG) -> None:
             actions[step] = action
             logprobs[step] = logprob
 
-            # TRY NOT TO MODIFY: execute the game and log data.
-            next_obs, reward, next_done, info = envs.step(action.cpu().numpy())
-            rewards[step] = torch.tensor(reward).to(device).view(-1)
-            next_obs, next_done = torch.Tensor(next_obs).to(device), torch.Tensor(next_done).to(device)
+            observation, reward, done, info = envs.step(action.cpu().numpy())
+            rewards[step] = torch.as_tensor(reward, device=device)
+            next_obs = torch.as_tensor(observation, dtype=torch.float32, device=device)
+            next_done = torch.as_tensor(done, dtype=torch.float32, device=device)
 
-            for idx, d in enumerate(next_done):
-                if d:
-                    print(f"global_step={global_step}, episodic_return={info['r'][idx]}")
-                    avg_returns.append(info["r"][idx])
-                    writer.add_scalar("charts/avg_episodic_return", np.average(avg_returns), global_step)
-                    writer.add_scalar("charts/episodic_return", info["r"][idx], global_step)
-                    writer.add_scalar("charts/episodic_length", info["l"][idx], global_step)
-
-            # 与环境同步：本轮有 episode 结束（环境已自动重开）时清空包装器辅助状态
-            if next_done.any():
+            finished = np.flatnonzero(done)
+            for idx in finished:
+                print(f"global_step={global_step}, episodic_return={info['r'][idx]}")
+                avg_returns.append(info["r"][idx])
+                writer.add_scalar("charts/avg_episodic_return", np.average(avg_returns), global_step)
+                writer.add_scalar("charts/episodic_return", info["r"][idx], global_step)
+                writer.add_scalar("charts/episodic_length", info["l"][idx], global_step)
+            if finished.size:
                 wrapper.reset()
 
         # bootstrap value if not done
         with torch.no_grad():
-            next_value = wrapper.value(next_obs).reshape(1, -1)
+            next_value = wrapper.value(next_obs)
             advantages = torch.zeros_like(rewards).to(device)
             lastgaelam = 0
             for t in reversed(range(cfg.num_steps)):
@@ -602,12 +655,10 @@ def run(cfg: Config = CONFIG) -> None:
         b_inds = np.arange(batch_size)
         clipfracs = []
         for epoch in range(cfg.update_epochs):
+            epoch_kl = torch.zeros((), device=device)
             np.random.shuffle(b_inds)
-            for start in range(0, batch_size, minibatch_size):
-                end = start + minibatch_size
-                mb_inds = b_inds[start:end]
-
-                out = wrapper.evaluate(b_obs[mb_inds], b_actions.long()[mb_inds])
+            for mb_inds in np.array_split(b_inds, cfg.num_minibatches):
+                out = wrapper.evaluate(b_obs[mb_inds], b_actions[mb_inds])
                 newlogprob, entropy, newvalue = out["logprob"], out["entropy"], out["value"]
                 logratio = newlogprob - b_logprobs[mb_inds]
                 ratio = logratio.exp()
@@ -615,11 +666,11 @@ def run(cfg: Config = CONFIG) -> None:
                 with torch.no_grad():
                     # calculate approx_kl http://joschu.net/blog/kl-approx.html
                     old_approx_kl = (-logratio).mean()
-                    approx_kl = ((ratio - 1) - logratio).mean()
+                    epoch_kl += (logratio.expm1() - logratio).sum()
                     clipfracs += [((ratio - 1.0).abs() > cfg.clip_coef).float().mean().item()]
 
                 mb_advantages = b_advantages[mb_inds]
-                if cfg.norm_adv:
+                if cfg.norm_adv and mb_advantages.numel() > 1:
                     mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
 
                 # Wrapper loss
@@ -650,6 +701,7 @@ def run(cfg: Config = CONFIG) -> None:
                 nn.utils.clip_grad_norm_(wrapper.parameters(), cfg.max_grad_norm)
                 optimizer.step()
 
+            approx_kl = epoch_kl / batch_size
             if cfg.target_kl is not None and approx_kl > cfg.target_kl:
                 break
 
@@ -693,7 +745,7 @@ def run(cfg: Config = CONFIG) -> None:
                     f"（场均 {m['goals_for_per_game']:.2f} / {m['goals_against_per_game']:.2f}）",
                     flush=True,
                 )
-        if cfg.save_every_iters and iteration % cfg.save_every_iters == 0:
+        if iteration == num_iterations or (cfg.save_every_iters and iteration % cfg.save_every_iters == 0):
             save_checkpoint(
                 cfg,
                 checkpoint_path(cfg, iteration),
@@ -703,18 +755,6 @@ def run(cfg: Config = CONFIG) -> None:
                 avg_returns=avg_returns,
                 wrapper=wrapper,
             )
-
-    save_checkpoint(
-        cfg,
-        checkpoint_path(cfg, num_iterations),
-        iteration=num_iterations,
-        global_step=global_step,
-        optimizer=optimizer,
-        avg_returns=avg_returns,
-        wrapper=wrapper,
-    )
-    envs.close()
-    writer.close()
 
 
 if __name__ == "__main__":

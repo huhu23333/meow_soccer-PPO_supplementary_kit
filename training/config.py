@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from numbers import Integral
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -108,7 +109,7 @@ class Config:
     resume_from: str = ""
     """从哪个 .pt 恢复训练（模型 / 优化器 / 轮数）；空串 = 从头训练。
     普通 PPO 与 TBPTT 的检查点格式不同，两个脚本不要共用同一个 resume_from 文件。
-    续训不恢复随机数状态，config 未修改时结果与不中断训练统计一致。相对路径按本文件所在目录解析。"""
+    续训从新对局开始，采样种子由 seed 与断点的 global_step 派生。相对路径按本文件所在目录解析。"""
 
     # =========================================================================
     # 二、仅普通 PPO（training/ppo_soccer_ff.py）使用
@@ -152,7 +153,7 @@ class Config:
     """TBPTT 每段参与反传的步数（use_tbptt=True 时生效；要求 1 <= sequence_length <= num_steps）"""
     chunk_stride: int = 8
     """TBPTT 分块步长：相邻两段起点的间隔（use_tbptt=True 时生效）。
-    默认等于 sequence_length；要求 1 <= chunk_stride <= sequence_length。
+    等于 sequence_length 时各段首尾相接；要求 1 <= chunk_stride <= sequence_length。
     小于 sequence_length 时相邻段重叠，重叠步按覆盖次数分摊 loss 权重。"""
     initial_steps: int = 48
     """开头按步长 1 启动分块的步数（use_tbptt=True 时生效）。
@@ -160,8 +161,32 @@ class Config:
     用于加强初始状态附近的分段覆盖；要求 0 <= initial_steps <= num_steps。"""
     burn_in: int = 16
     """TBPTT 每段之前用于重建状态的无梯度步数（use_tbptt=True 时生效）。
-    段起点 s 的状态这样得到：burn_in >= s 时从 rollout 起点用保存的初始状态精确重放；
-    否则从 s-burn_in 处的零状态重放 burn_in 步（近似，0 表示非首段直接冷启动）。"""
+    从 max(0, s-burn_in) 处保存的采样状态开始，用当前网络无梯度重放到段起点 s。
+    设为 0 时直接使用段起点的采样状态。"""
+
+
+def validate_common_config(cfg: Config) -> None:
+    from opponents import resolve_opponent
+
+    for name in ("num_games", "num_steps", "num_minibatches", "update_epochs", "threads"):
+        value = getattr(cfg, name)
+        if not isinstance(value, Integral) or value <= 0:
+            raise SystemExit(f"{name} 必须是正整数")
+    if cfg.save_every_iters < 0 or cfg.eval_every_iters < 0:
+        raise SystemExit("save_every_iters 和 eval_every_iters 必须非负")
+    if not cfg.train_opponents or len(cfg.train_opponents) != len(cfg.train_opp_games):
+        raise SystemExit("train_opponents 与 train_opp_games 必须非空且等长")
+    if any(not isinstance(n, Integral) or n <= 0 for n in cfg.train_opp_games):
+        raise SystemExit("train_opp_games 里每个对手的局数必须是正整数")
+    if sum(cfg.train_opp_games) != cfg.num_games:
+        raise SystemExit(f"train_opp_games 之和必须等于 num_games={cfg.num_games}")
+    opponents = set(cfg.train_opponents)
+    if cfg.eval_every_iters:
+        if cfg.eval_games <= 0 or not cfg.eval_opponents:
+            raise SystemExit("启用评测时 eval_games 必须大于 0 且 eval_opponents 不能为空")
+        opponents.update(cfg.eval_opponents)
+    for name in sorted(opponents):
+        resolve_opponent(name)
 
 
 CONFIG = Config()
